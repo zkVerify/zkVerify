@@ -75,6 +75,7 @@ pub use pallet_verifiers_macros::*;
 pub mod common;
 #[allow(missing_docs)]
 pub mod mock;
+pub mod precheck;
 /// The traits and basic implementations for the verifier pallets.
 pub mod traits;
 
@@ -492,6 +493,83 @@ pub mod pallet {
                 None => unreachable!(),
             });
             Ok(())
+        }
+    }
+
+    impl<T: Config<I>, I: 'static> Pallet<T, I>
+    where
+        I: Verifier,
+    {
+        /// Extract the verification work contained in `call`, if any, for the node-side
+        /// sandboxed pre-check. `verifier` is the index of this pallet in the runtime.
+        ///
+        /// Returns `None` when there is nothing to verify or when the call would fail at
+        /// dispatch before any verification (disabled verifier, unknown vk hash).
+        pub fn precheck_extract(
+            verifier: u8,
+            call: &Call<T, I>,
+        ) -> Option<crate::precheck::PrecheckInput> {
+            use crate::precheck::{PrecheckInput, PrecheckOp};
+
+            if Self::disabled().unwrap_or_default() {
+                return None;
+            }
+            match call {
+                Call::submit_proof {
+                    vk_or_hash,
+                    proof,
+                    pubs,
+                    ..
+                } => {
+                    let (vk, validate_vk) = match vk_or_hash {
+                        VkOrHash::Hash(h) => (Vks::<T, I>::get(h)?.vk.encode(), false),
+                        VkOrHash::Vk(vk) => (vk.encode(), true),
+                    };
+                    Some(PrecheckInput {
+                        verifier,
+                        op: PrecheckOp::SubmitProof { validate_vk },
+                        vk,
+                        proof: proof.encode(),
+                        pubs: pubs.encode(),
+                        state: Default::default(),
+                    })
+                }
+                Call::register_vk { vk } => Some(PrecheckInput {
+                    verifier,
+                    op: PrecheckOp::RegisterVk,
+                    vk: vk.encode(),
+                    proof: Default::default(),
+                    pubs: Default::default(),
+                    state: Default::default(),
+                }),
+                _ => None,
+            }
+        }
+
+        /// Run a pre-check job extracted by [`Self::precheck_extract`]: the same verifier calls
+        /// that the dispatch would do, without touching the state.
+        pub fn precheck_run(
+            input: &crate::precheck::PrecheckInput,
+        ) -> Result<(), crate::precheck::PrecheckError> {
+            use crate::precheck::{PrecheckError, PrecheckOp};
+            use codec::DecodeAll;
+
+            let vk =
+                I::Vk::decode_all(&mut input.vk.as_slice()).map_err(|_| PrecheckError::Decode)?;
+            match input.op {
+                PrecheckOp::RegisterVk => I::validate_vk(&vk),
+                PrecheckOp::SubmitProof { validate_vk } => {
+                    let proof = I::Proof::decode_all(&mut input.proof.as_slice())
+                        .map_err(|_| PrecheckError::Decode)?;
+                    let pubs = I::Pubs::decode_all(&mut input.pubs.as_slice())
+                        .map_err(|_| PrecheckError::Decode)?;
+                    if validate_vk {
+                        I::validate_vk(&vk).map_err(|_| PrecheckError::Rejected)?;
+                    }
+                    I::verify_proof(&vk, &proof, &pubs).map(|_| ())
+                }
+            }
+            .map_err(|_| PrecheckError::Rejected)
         }
     }
 

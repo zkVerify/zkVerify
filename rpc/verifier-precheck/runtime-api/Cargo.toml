@@ -1,0 +1,19 @@
+[package]
+name = "verifier-precheck-runtime-api"
+version = "0.1.0"
+description = "Runtime API used by the node to pre-check the verifier extrinsics in a sandbox"
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+pallet-verifiers = { workspace = true }
+sp-api = { workspace = true }
+
+[features]
+default = [ "std" ]
+std = [ "pallet-verifiers/std", "sp-api/std" ]

@@ -21,3 +21,4 @@ and `polkadot-service`, since zkVerify has its own service layer and CLI.
 - Replaced `polkadot_cli::Cli` with `zkv_cli::Cli`
 - Replaced `polkadot_test_client` with `test_client` in tests
 - Removed `enable_beefy` field from `NewFullParams` (not supported in zkv-service)
+- Added `proof_precheck: None` to `NewFullParams` (the proof pre-check is only for the relay chain authors)

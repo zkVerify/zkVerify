@@ -100,7 +100,16 @@ diff -ruN '--exclude=patch.patch' '--exclude=PATCH.md' '--exclude=rustfmt.toml' 
  		force_authoring_backoff: false,
  		telemetry_worker_handle,
 
-@@ -448,8 +448,9 @@
+@@ -419,6 +419,8 @@
+ 		keep_finalized_for: None,
+ 		invulnerable_ah_collators: HashSet::new(),
+ 		collator_protocol_hold_off: None,
++		// zkVerify customization: the proof pre-check is only for the relay chain authors
++		proof_precheck: None,
+ 	};
+
+ 	let (relay_chain_full_node, paranode_req_receiver) = match config.network.network_backend {
+@@ -448,8 +450,9 @@
  )> {
  	// This is essentially a hack, but we want to ensure that we send the correct node version
  	// to the telemetry.
@@ -112,7 +121,7 @@ diff -ruN '--exclude=patch.patch' '--exclude=PATCH.md' '--exclude=rustfmt.toml' 
 
  	let (full_node, collator_key, paranode_req_receiver) = build_polkadot_full_node(
  		polkadot_config,
-@@ -478,7 +479,8 @@
+@@ -478,7 +481,8 @@
  	use super::*;
 
  	use polkadot_primitives::Block as PBlock;

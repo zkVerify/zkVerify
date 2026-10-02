@@ -31,6 +31,8 @@ pub mod builder;
 #[cfg(feature = "full-node")]
 pub mod overseer;
 #[cfg(feature = "full-node")]
+pub mod precheck;
+#[cfg(feature = "full-node")]
 pub mod workers;
 
 #[cfg(feature = "full-node")]
@@ -365,7 +367,7 @@ macro_rules! chain_ops {
             import_queue,
             task_manager,
             ..
-        } = new_partial::<LongestChain<_, Block>>(&mut config, basics, chain_selection)?;
+        } = new_partial::<LongestChain<_, Block>>(&mut config, None, basics, chain_selection)?;
         Ok((client, backend, import_queue, task_manager))
     }};
 }
