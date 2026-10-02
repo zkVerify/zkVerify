@@ -15,6 +15,7 @@ zkv-runtime = { workspace = true, features = ["std", "volta"] }
 zkv-benchmarks = { workspace = true }
 native = { workspace = true, features = ["std"] }
 aggregate-rpc = { workspace = true, features = ["std"] }
+verifier-precheck-runtime-api = { workspace = true, features = ["std"] }
 vk-hash = { workspace = true }
 
 sc-authority-discovery = { workspace = true }

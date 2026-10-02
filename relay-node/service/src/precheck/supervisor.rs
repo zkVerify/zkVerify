@@ -1,0 +1,327 @@
+// Copyright 2026, Horizen Labs, Inc.
+
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! The supervisor: a pool of worker processes, each one driven by a dedicated thread that
+//! enforces the time limit and kills the worker when it's exceeded.
+
+use super::{
+    protocol::{read_frame, write_frame, Request, Response, Verdict},
+    PrecheckConfig, LOG_TARGET,
+};
+use futures::channel::oneshot;
+use std::{
+    io::BufReader,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use verifier_precheck_runtime_api::PrecheckInput;
+
+/// How long a worker may take to start and compile a runtime.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A pre-check request: the jobs extracted from an extrinsic and the runtime to run them with.
+#[derive(Debug)]
+pub struct Job {
+    /// Identifies the runtime code.
+    pub code_hash: Vec<u8>,
+    /// The runtime code.
+    pub code: Arc<Vec<u8>>,
+    /// The runtime heap pages.
+    pub heap_pages: Option<u64>,
+    /// The jobs.
+    pub inputs: Arc<Vec<PrecheckInput>>,
+}
+
+/// The pre-check result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every job succeeded.
+    Valid,
+    /// A job failed quickly: the extrinsic would fail at dispatch.
+    Invalid(String),
+    /// A job trapped.
+    Trapped(String),
+    /// The jobs exceeded the time limit.
+    Timeout,
+    /// The worker died while running the jobs.
+    Crashed,
+    /// The pre-check could not run (e.g. the worker cannot start).
+    Unavailable(String),
+}
+
+type Queued = (Job, oneshot::Sender<Outcome>);
+
+/// Handle to the worker pool.
+pub struct Precheck {
+    queue: Sender<Queued>,
+}
+
+impl Precheck {
+    /// Start `config.workers` dispatcher threads. The worker processes are spawned lazily.
+    pub fn new(config: PrecheckConfig) -> Self {
+        let (queue, rx) = mpsc::channel::<Queued>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..config.workers.max(1) {
+            let rx = rx.clone();
+            let config = config.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("proof-precheck-{i}"))
+                .spawn(move || dispatch(config, rx))
+                .expect("cannot spawn the proof pre-check thread");
+        }
+        Self { queue }
+    }
+
+    /// Run the job in a worker.
+    pub async fn check(&self, job: Job) -> Outcome {
+        let (tx, rx) = oneshot::channel();
+        if self.queue.send((job, tx)).is_err() {
+            return Outcome::Unavailable("no dispatcher".into());
+        }
+        rx.await
+            .unwrap_or_else(|_| Outcome::Unavailable("dispatcher stopped".into()))
+    }
+}
+
+fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
+    let mut worker: Option<Worker> = None;
+    loop {
+        let next = match rx.lock() {
+            Ok(rx) => rx.recv(),
+            Err(_) => return,
+        };
+        let Ok((job, reply)) = next else { return };
+        let mut outcome = run(&config, &mut worker, &job);
+        if matches!(outcome, Outcome::Unavailable(_)) && worker.is_none() {
+            // The idle worker could have died for reasons unrelated to this job: retry once
+            // with a fresh one.
+            outcome = run(&config, &mut worker, &job);
+        }
+        let _ = reply.send(outcome);
+    }
+}
+
+fn run(config: &PrecheckConfig, slot: &mut Option<Worker>, job: &Job) -> Outcome {
+    let worker = match slot {
+        Some(w) => w,
+        None => match Worker::spawn(config) {
+            Ok(w) => slot.insert(w),
+            Err(e) => return Outcome::Unavailable(format!("cannot spawn the worker: {e}")),
+        },
+    };
+    if worker.loaded.as_ref() != Some(&job.code_hash) {
+        let load = Request::Load {
+            code_hash: job.code_hash.clone(),
+            code: job.code.clone(),
+            heap_pages: job.heap_pages,
+            default_heap_pages: config.default_heap_pages,
+            cache_path: config
+                .cache_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        };
+        let res = worker.request(&load, LOAD_TIMEOUT);
+        match res {
+            Ok(Response::Loaded(Ok(()))) => worker.loaded = Some(job.code_hash.clone()),
+            Ok(Response::Loaded(Err(e))) => {
+                return Outcome::Unavailable(format!("cannot load the runtime: {e}"))
+            }
+            res => {
+                log::warn!(target: LOG_TARGET, "worker failed to load the runtime: {res:?}");
+                *slot = None;
+                return Outcome::Unavailable("the worker failed to load the runtime".into());
+            }
+        }
+    }
+    match worker.request(&Request::Verify(job.inputs.clone()), config.timeout) {
+        Ok(Response::Verified(verdict)) => match verdict {
+            Verdict::Valid => Outcome::Valid,
+            Verdict::Invalid(e) => Outcome::Invalid(e),
+            Verdict::Trapped(e) => Outcome::Trapped(e),
+        },
+        Err(WorkerError::Timeout) => {
+            *slot = None;
+            Outcome::Timeout
+        }
+        Err(WorkerError::Send) => {
+            // The worker was already gone when we sent the job.
+            *slot = None;
+            Outcome::Unavailable("the worker is gone".into())
+        }
+        Ok(Response::Loaded(_)) | Err(WorkerError::Crashed) => {
+            *slot = None;
+            Outcome::Crashed
+        }
+    }
+}
+
+#[derive(Debug)]
+enum WorkerError {
+    Send,
+    Timeout,
+    Crashed,
+}
+
+struct Worker {
+    child: Child,
+    stdin: ChildStdin,
+    responses: Receiver<Response>,
+    loaded: Option<Vec<u8>>,
+}
+
+impl Worker {
+    fn spawn(config: &PrecheckConfig) -> std::io::Result<Self> {
+        let (program, args) = &config.worker_command;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child.stdin.take().expect("stdin is piped; qed");
+        let stdout = child.stdout.take().expect("stdout is piped; qed");
+        let (tx, responses) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("proof-precheck-reader".into())
+            .spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                // Stop on EOF or on a malformed message: dropping `tx` signals the crash.
+                while let Ok(Some(response)) = read_frame::<Response>(&mut stdout) {
+                    if tx.send(response).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            child,
+            stdin,
+            responses,
+            loaded: None,
+        })
+    }
+
+    fn request(&mut self, request: &Request, timeout: Duration) -> Result<Response, WorkerError> {
+        write_frame(&mut self.stdin, request).map_err(|_| WorkerError::Send)?;
+        self.responses.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => WorkerError::Timeout,
+            RecvTimeoutError::Disconnected => WorkerError::Crashed,
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use verifier_precheck_runtime_api::PrecheckOp;
+
+    // Frames of `Response::Loaded(Ok(()))` and `Response::Verified(Verdict::Valid)`.
+    const LOADED: &str = r"\002\000\000\000\000\000";
+    const VALID: &str = r"\002\000\000\000\001\000";
+
+    /// A fake worker: a shell script that answers with canned frames.
+    fn config(script: String, timeout: Duration) -> PrecheckConfig {
+        PrecheckConfig {
+            timeout,
+            workers: 1,
+            worker_command: ("sh".into(), vec!["-c".into(), script]),
+            cache_path: None,
+            default_heap_pages: None,
+        }
+    }
+
+    fn job() -> Job {
+        Job {
+            code_hash: vec![1],
+            code: Arc::new(vec![0; 16]),
+            heap_pages: None,
+            inputs: Arc::new(vec![PrecheckInput {
+                verifier: 1,
+                op: PrecheckOp::RegisterVk,
+                vk: vec![],
+                proof: vec![],
+                pubs: vec![],
+                state: vec![],
+            }]),
+        }
+    }
+
+    fn check(precheck: &Precheck) -> Outcome {
+        futures::executor::block_on(precheck.check(job()))
+    }
+
+    #[test]
+    fn report_the_worker_verdict() {
+        let precheck = Precheck::new(config(
+            format!("printf '{LOADED}{VALID}{VALID}'; sleep 30"),
+            Duration::from_secs(10),
+        ));
+        assert_eq!(check(&precheck), Outcome::Valid);
+        // Same runtime: no reload, the worker is reused.
+        assert_eq!(check(&precheck), Outcome::Valid);
+    }
+
+    #[test]
+    fn kill_the_worker_on_timeout() {
+        let precheck = Precheck::new(config(
+            format!("printf '{LOADED}'; sleep 30"),
+            Duration::from_millis(200),
+        ));
+        let start = Instant::now();
+        assert_eq!(check(&precheck), Outcome::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // A fresh worker serves the next request.
+        assert_eq!(check(&precheck), Outcome::Timeout);
+    }
+
+    #[test]
+    fn report_a_crash() {
+        // Read the first byte of the `Verify` request and die.
+        let precheck = Precheck::new(config(
+            format!("printf '{LOADED}'; head -c 1 >/dev/null; exit 1"),
+            Duration::from_secs(10),
+        ));
+        assert_eq!(check(&precheck), Outcome::Crashed);
+    }
+
+    #[test]
+    fn be_unavailable_when_the_worker_cannot_start() {
+        let mut config = config(String::new(), Duration::from_secs(1));
+        config.worker_command = ("/nonexistent/worker".into(), vec![]);
+        let precheck = Precheck::new(config);
+        assert!(matches!(check(&precheck), Outcome::Unavailable(_)));
+    }
+
+    #[test]
+    fn be_unavailable_when_the_runtime_does_not_load() {
+        // `Response::Loaded(Err("e"))`
+        let precheck = Precheck::new(config(
+            r"printf '\004\000\000\000\000\001\004e'; sleep 30".into(),
+            Duration::from_secs(1),
+        ));
+        assert!(matches!(check(&precheck), Outcome::Unavailable(_)));
+    }
+}

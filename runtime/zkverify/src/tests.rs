@@ -23,6 +23,7 @@ mod availability;
 mod misc;
 mod pallets_interact;
 mod payout;
+mod precheck;
 mod proxy;
 mod specs;
 mod testsfixtures;

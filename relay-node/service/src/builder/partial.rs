@@ -148,6 +148,7 @@ pub(crate) type ServicePartialComponents<ChainSelection> = sc_service::PartialCo
 
 pub(crate) fn new_partial<ChainSelection>(
     config: &mut Configuration,
+    proof_precheck: Option<crate::precheck::ProofPrecheckParams>,
     Basics {
         task_manager,
         backend,
@@ -160,8 +161,15 @@ pub(crate) fn new_partial<ChainSelection>(
 where
     ChainSelection: 'static + SelectChain<Block>,
 {
-    let transaction_pool = Arc::from(
-        sc_transaction_pool::Builder::new(
+    let transaction_pool = Arc::from(match proof_precheck {
+        Some(params) => crate::precheck::new_transaction_pool(
+            params,
+            task_manager.spawn_essential_handle(),
+            client.clone(),
+            config.role.is_authority(),
+            config.prometheus_registry(),
+        ),
+        None => sc_transaction_pool::Builder::new(
             task_manager.spawn_essential_handle(),
             client.clone(),
             config.role.is_authority().into(),
@@ -169,7 +177,7 @@ where
         .with_options(config.transaction_pool.clone())
         .with_prometheus(config.prometheus_registry())
         .build(),
-    );
+    });
 
     let grandpa_hard_forks = Vec::new();
 
