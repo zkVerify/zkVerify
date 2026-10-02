@@ -129,6 +129,8 @@ pub struct NewFullParams<OverseerGenerator: OverseerGen> {
         std::collections::HashSet<polkadot_node_network_protocol::PeerId>,
     /// Override for `HOLD_OFF_DURATION` constant.
     pub collator_protocol_hold_off: Option<Duration>,
+    /// Pre-check the verifier extrinsics in a sandbox before admitting them in the pool.
+    pub proof_precheck: Option<crate::precheck::ProofPrecheckParams>,
 }
 
 pub struct NewFull {
@@ -195,7 +197,7 @@ where
     /// Create new service builder.
     pub fn new(
         mut config: Configuration,
-        params: NewFullParams<OverseerGenerator>,
+        mut params: NewFullParams<OverseerGenerator>,
     ) -> Result<ServiceBuilder<OverseerGenerator, Network>, Error> {
         let basics = new_partial_basics(&mut config, params.telemetry_worker_handle.clone())?;
 
@@ -219,7 +221,12 @@ where
             SelectRelayChain::new_longest_chain(basics.backend.clone())
         };
 
-        let partial_components = new_partial(&mut config, basics, select_chain)?;
+        let partial_components = new_partial(
+            &mut config,
+            params.proof_precheck.take(),
+            basics,
+            select_chain,
+        )?;
 
         let net_config = sc_network::config::FullNetworkConfiguration::<_, _, Network>::new(
             &config.network,
@@ -277,6 +284,7 @@ where
                     keep_finalized_for,
                     invulnerable_ah_collators,
                     collator_protocol_hold_off,
+                    proof_precheck: _,
                 },
             partial_components:
                 sc_service::PartialComponents {

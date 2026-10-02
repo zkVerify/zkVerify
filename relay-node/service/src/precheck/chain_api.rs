@@ -1,0 +1,234 @@
+// Copyright 2026, Horizen Labs, Inc.
+
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! A [`ChainApi`] that adds the sandboxed pre-check to the stock transaction validation.
+
+use super::{Job, Outcome, Precheck, LOG_TARGET};
+use crate::{Block, FullClient};
+use codec::Decode;
+use sc_client_api::StorageProvider;
+use sc_transaction_pool::{ChainApi, FullChainApi, ValidateTransactionPriority};
+use sp_api::{ApiExt, ProvideRuntimeApi};
+use sp_blockchain::TreeRoute;
+use sp_core::storage::{well_known_keys, StorageKey};
+use sp_runtime::{
+    generic::BlockId,
+    traits::{Block as BlockT, NumberFor},
+    transaction_validity::{InvalidTransaction, TransactionSource, TransactionValidity},
+};
+use std::sync::{Arc, Mutex};
+use verifier_precheck_runtime_api::{VerifierPrecheckApi, PRECHECK_TIMEOUT, PRECHECK_TRAPPED};
+
+type Hash = <Block as BlockT>::Hash;
+type Extrinsic = <Block as BlockT>::Extrinsic;
+type Inner = FullChainApi<FullClient, Block>;
+
+/// The last runtime code read from the state, identified by the hash of its storage value.
+type CodeCache = Option<(Vec<u8>, Arc<Vec<u8>>)>;
+
+/// Wraps [`FullChainApi`]: after the stock validation succeeds, run the verification work
+/// contained in the extrinsic in a sandbox and reject the extrinsic if it takes too long.
+pub struct PrecheckChainApi {
+    inner: Inner,
+    client: Arc<FullClient>,
+    precheck: Precheck,
+    code: Mutex<CodeCache>,
+}
+
+impl PrecheckChainApi {
+    /// Wrap `inner`.
+    pub fn new(inner: Inner, client: Arc<FullClient>, precheck: Precheck) -> Self {
+        Self {
+            inner,
+            client,
+            precheck,
+            code: Mutex::new(None),
+        }
+    }
+
+    /// The pre-check job for `uxt` at `at`, if the stock validation accepted it. `None` if
+    /// there's nothing to check.
+    fn job(&self, at: Hash, validity: &TransactionValidity, uxt: &Extrinsic) -> Option<Job> {
+        // Keep it before `prepare`: the stock validation enforces `MAX_EXTRINSIC_DEPTH`, which
+        // bounds the nesting walked by `VerifierPrecheckApi::extract`.
+        if validity.is_err() {
+            return None;
+        }
+        self.prepare(at, uxt)
+    }
+
+    /// Build the pre-check job for `uxt` at `at`. `None` if there's nothing to check.
+    fn prepare(&self, at: Hash, uxt: &Extrinsic) -> Option<Job> {
+        let api = self.client.runtime_api();
+        match api.api_version::<dyn VerifierPrecheckApi<Block>>(at) {
+            Ok(Some(v)) if v >= 1 => {}
+            // Runtimes before the upgrade.
+            Ok(_) => return None,
+            Err(e) => {
+                log::warn!(target: LOG_TARGET, "cannot get the runtime api version: {e}");
+                return None;
+            }
+        }
+        let inputs = match api.extract(at, uxt.clone()) {
+            Ok(inputs) if inputs.is_empty() => return None,
+            Ok(inputs) => inputs,
+            Err(e) => {
+                log::warn!(target: LOG_TARGET, "cannot extract the proofs: {e}");
+                return None;
+            }
+        };
+        match self.runtime_code(at) {
+            Ok((code_hash, code, heap_pages)) => Some(Job {
+                code_hash,
+                code,
+                heap_pages,
+                inputs: Arc::new(inputs),
+            }),
+            Err(e) => {
+                log::warn!(target: LOG_TARGET, "cannot read the runtime code: {e}");
+                None
+            }
+        }
+    }
+
+    fn runtime_code(
+        &self,
+        at: Hash,
+    ) -> Result<(Vec<u8>, Arc<Vec<u8>>, Option<u64>), sp_blockchain::Error> {
+        let code_key = StorageKey(well_known_keys::CODE.to_vec());
+        let code_hash = self
+            .client
+            .storage_hash(at, &code_key)?
+            .ok_or_else(|| sp_blockchain::Error::Backend("no runtime code".into()))?
+            .as_ref()
+            .to_vec();
+        let heap_pages = self
+            .client
+            .storage(at, &StorageKey(well_known_keys::HEAP_PAGES.to_vec()))?
+            .and_then(|d| u64::decode(&mut d.0.as_slice()).ok());
+        let mut cache = self.code.lock().expect("poisoned only on panic; qed");
+        let code = match cache.as_ref() {
+            Some((hash, code)) if *hash == code_hash => code.clone(),
+            _ => {
+                let code = Arc::new(
+                    self.client
+                        .storage(at, &code_key)?
+                        .ok_or_else(|| sp_blockchain::Error::Backend("no runtime code".into()))?
+                        .0,
+                );
+                *cache = Some((code_hash.clone(), code.clone()));
+                code
+            }
+        };
+        Ok((code_hash, code, heap_pages))
+    }
+
+    /// Combine the stock validity with the pre-check outcome.
+    fn apply(
+        &self,
+        validity: TransactionValidity,
+        uxt: &Extrinsic,
+        outcome: Outcome,
+    ) -> TransactionValidity {
+        let reject = |code: u8| {
+            log::info!(
+                target: LOG_TARGET,
+                "rejecting extrinsic {:?}: {outcome:?}",
+                self.inner.hash_and_length(uxt).0
+            );
+            Err(InvalidTransaction::Custom(code).into())
+        };
+        match outcome {
+            // Proofs that fail quickly are admitted: they are included and pay their fee.
+            Outcome::Valid | Outcome::Invalid(_) => validity,
+            Outcome::Trapped(_) => reject(PRECHECK_TRAPPED),
+            Outcome::Timeout | Outcome::Crashed => reject(PRECHECK_TIMEOUT),
+            Outcome::Unavailable(e) => {
+                // Fail open: the pre-check is an optimization for honest authors.
+                log::warn!(target: LOG_TARGET, "pre-check unavailable: {e}");
+                validity
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ChainApi for PrecheckChainApi {
+    type Block = Block;
+    type Error = <Inner as ChainApi>::Error;
+
+    async fn validate_transaction(
+        &self,
+        at: Hash,
+        source: TransactionSource,
+        uxt: Arc<Extrinsic>,
+        validation_priority: ValidateTransactionPriority,
+    ) -> Result<TransactionValidity, Self::Error> {
+        let validity = self
+            .inner
+            .validate_transaction(at, source, uxt.clone(), validation_priority)
+            .await?;
+        Ok(match self.job(at, &validity, &uxt) {
+            None => validity,
+            Some(job) => self.apply(validity, &uxt, self.precheck.check(job).await),
+        })
+    }
+
+    fn validate_transaction_blocking(
+        &self,
+        at: Hash,
+        source: TransactionSource,
+        uxt: Arc<Extrinsic>,
+    ) -> Result<TransactionValidity, Self::Error> {
+        let validity = self
+            .inner
+            .validate_transaction_blocking(at, source, uxt.clone())?;
+        Ok(match self.job(at, &validity, &uxt) {
+            None => validity,
+            Some(job) => self.apply(
+                validity,
+                &uxt,
+                futures::executor::block_on(self.precheck.check(job)),
+            ),
+        })
+    }
+
+    fn block_id_to_number(
+        &self,
+        at: &BlockId<Block>,
+    ) -> Result<Option<NumberFor<Block>>, Self::Error> {
+        self.inner.block_id_to_number(at)
+    }
+
+    fn block_id_to_hash(&self, at: &BlockId<Block>) -> Result<Option<Hash>, Self::Error> {
+        self.inner.block_id_to_hash(at)
+    }
+
+    fn hash_and_length(&self, uxt: &Extrinsic) -> (Hash, usize) {
+        self.inner.hash_and_length(uxt)
+    }
+
+    async fn block_body(&self, at: Hash) -> Result<Option<Vec<Extrinsic>>, Self::Error> {
+        self.inner.block_body(at).await
+    }
+
+    fn block_header(&self, at: Hash) -> Result<Option<<Block as BlockT>::Header>, Self::Error> {
+        self.inner.block_header(at)
+    }
+
+    fn tree_route(&self, from: Hash, to: Hash) -> Result<TreeRoute<Block>, Self::Error> {
+        self.inner.tree_route(from, to)
+    }
+}

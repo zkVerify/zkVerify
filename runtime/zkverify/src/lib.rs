@@ -107,6 +107,7 @@ mod macros;
 mod migrations;
 mod payout;
 mod payout_conf;
+mod precheck;
 mod proxy;
 #[cfg(test)]
 mod tests;
@@ -1752,6 +1753,20 @@ impl_runtime_apis! {
             statement: sp_core::H256
         ) -> Result<aggregate_rpc_runtime_api::MerkleProof, aggregate_rpc_runtime_api::PathRequestError> {
             Aggregate::get_statement_path(domain_id, aggregation_id, statement).map(|c| c.into())
+        }
+    }
+
+    impl verifier_precheck_runtime_api::VerifierPrecheckApi<Block> for Runtime {
+        fn extract(
+            xt: <Block as BlockT>::Extrinsic,
+        ) -> Vec<verifier_precheck_runtime_api::PrecheckInput> {
+            precheck::extract(&xt.function)
+        }
+
+        fn verify(
+            input: verifier_precheck_runtime_api::PrecheckInput,
+        ) -> Result<(), verifier_precheck_runtime_api::PrecheckError> {
+            precheck::verify(&input)
         }
     }
 

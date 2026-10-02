@@ -17736,6 +17736,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "verifier-precheck-runtime-api"
+version = "0.1.0"
+dependencies = [
+ "pallet-verifiers",
+ "sp-api",
+]
+
+[[package]]
 name = "verifiers-traits"
 version = "0.1.0"
 dependencies = [
@@ -19495,6 +19503,7 @@ dependencies = [
  "staging-xcm-executor",
  "static_assertions",
  "substrate-wasm-builder",
+ "verifier-precheck-runtime-api",
  "xcm-runtime-apis",
 ]
 
@@ -19622,6 +19631,7 @@ dependencies = [
  "test-client",
  "thiserror 1.0.69",
  "tracing-gum",
+ "verifier-precheck-runtime-api",
  "vk-hash",
  "zkv-benchmarks",
  "zkv-runtime",

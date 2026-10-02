@@ -42,6 +42,7 @@ members = [
     "relay-node/test/substrate/client",
     "rpc/aggregate",
     "rpc/aggregate/runtime-api",
+    "rpc/verifier-precheck/runtime-api",
     "rpc/vk_hash",
     "paratest/runtime",
     "paratest/node",
@@ -240,6 +241,7 @@ sp-genesis-builder = { version = "0.21.0", default-features = false }
 sp-npos-elections = { version = "40.0.0", default-features = false }
 aggregate-rpc = { default-features = false, path = "rpc/aggregate" }
 aggregate-rpc-runtime-api = { default-features = false, path = "rpc/aggregate/runtime-api" }
+verifier-precheck-runtime-api = { default-features = false, path = "rpc/verifier-precheck/runtime-api" }
 
 frame-metadata-hash-extension = { version = "0.13.0", default-features = false }
 

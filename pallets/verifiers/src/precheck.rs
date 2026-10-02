@@ -1,0 +1,66 @@
+// Copyright 2026, Horizen Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// 	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Types used by the node-side sandboxed proof pre-check.
+//!
+//! The node extracts the verification work contained in an extrinsic (see
+//! [`crate::Pallet::precheck_extract`]) and runs it (see [`crate::Pallet::precheck_run`]) in a
+//! separate process with a wall-clock limit before admitting the extrinsic in the transaction
+//! pool. Nothing here is used during block execution.
+
+use alloc::vec::Vec;
+use codec::{Decode, Encode};
+use scale_info::TypeInfo;
+
+/// The verification work to pre-check.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub enum PrecheckOp {
+    /// `register_vk`: validate the verification key.
+    RegisterVk,
+    /// `submit_proof`: verify the proof, and validate the key first if it was provided inline.
+    SubmitProof {
+        /// The key was provided inline, so `submit_proof` also validates it.
+        validate_vk: bool,
+    },
+}
+
+/// A self-contained verification job: it carries everything needed to run it without access to
+/// the chain state.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub struct PrecheckInput {
+    /// The index of the verifier pallet in the runtime.
+    pub verifier: u8,
+    /// The work to do.
+    pub op: PrecheckOp,
+    /// The SCALE encoded verification key.
+    pub vk: Vec<u8>,
+    /// The SCALE encoded proof (empty for [`PrecheckOp::RegisterVk`]).
+    pub proof: Vec<u8>,
+    /// The SCALE encoded public inputs (empty for [`PrecheckOp::RegisterVk`]).
+    pub pubs: Vec<u8>,
+    /// The raw storage entries read by the verifier, if any.
+    pub state: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Why a pre-check job failed. Every variant means that the extrinsic would fail at dispatch too.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub enum PrecheckError {
+    /// No verifier pallet with the given index.
+    UnknownVerifier,
+    /// The verification key, the proof or the public inputs cannot be decoded.
+    Decode,
+    /// The verifier rejected the job.
+    Rejected,
+}

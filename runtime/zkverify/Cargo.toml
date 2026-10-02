@@ -90,6 +90,7 @@ pallet-crl = { workspace = true }
 pallet-token-claim = { workspace = true }
 static_assertions = "1.1.0"
 aggregate-rpc-runtime-api = { workspace = true }
+verifier-precheck-runtime-api = { workspace = true }
 
 pallet-verifiers = { workspace = true }
 pallet-ezkl-verifier = { workspace = true }
@@ -277,6 +278,7 @@ std = [
 	"sp-version/std",
 	"sp-weights/std",
 	"substrate-wasm-builder",
+	"verifier-precheck-runtime-api/std",
 	"xcm-builder/std",
 	"xcm-executor/std",
 	"xcm-runtime-apis/std",

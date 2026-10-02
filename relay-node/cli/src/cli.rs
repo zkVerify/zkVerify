@@ -58,6 +58,21 @@ pub enum Subcommand {
 
     /// Db meta columns information.
     ChainInfo(sc_cli::ChainInfoCmd),
+
+    /// Internal: serve the proof pre-check requests of the node. Spawned by the node itself.
+    #[command(name = service::precheck::WORKER_SUBCOMMAND, hide = true)]
+    PrecheckWorker,
+}
+
+/// When to pre-check the verifier extrinsics in a sandbox before admitting them in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ProofPrecheckMode {
+    /// Only on validators: the nodes that author blocks.
+    Auto,
+    /// Always.
+    On,
+    /// Never.
+    Off,
 }
 
 #[allow(missing_docs)]
@@ -112,6 +127,24 @@ pub struct RunCmd {
     /// TESTING ONLY: disable the version check between nodes and workers.
     #[arg(long, hide = true)]
     pub disable_worker_version_check: bool,
+
+    /// Verify the proofs contained in the extrinsics in a sandboxed worker process, under a time
+    /// limit, before admitting them in the transaction pool: extrinsics that exceed the limit are
+    /// rejected, so that they never reach a block authored by this node.
+    #[arg(long, value_enum, default_value_t = ProofPrecheckMode::Auto)]
+    pub proof_precheck: ProofPrecheckMode,
+
+    /// The maximum time, in milliseconds, to verify all the proofs contained in an extrinsic
+    /// during the pre-check.
+    #[arg(
+        long,
+        default_value_t = service::precheck::PrecheckConfig::DEFAULT_TIMEOUT.as_millis() as u64
+    )]
+    pub proof_precheck_timeout_ms: u64,
+
+    /// The number of proof pre-check worker processes.
+    #[arg(long, default_value_t = service::precheck::PrecheckConfig::DEFAULT_WORKERS)]
+    pub proof_precheck_workers: usize,
 }
 
 #[allow(missing_docs)]

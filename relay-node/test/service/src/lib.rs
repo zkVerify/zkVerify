@@ -101,6 +101,7 @@ pub fn new_full(
             keep_finalized_for: None,
             invulnerable_ah_collators: std::collections::HashSet::new(),
             collator_protocol_hold_off: None,
+            proof_precheck: None,
         },
     )
 }
