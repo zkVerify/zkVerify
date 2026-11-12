@@ -1,0 +1,12 @@
+Description: Testing that the block author pre-checks the proofs gossiped by its peers, and keeps out of its blocks those exceeding the pre-check timeout
+Network: ./network_defs/precheck_timeout.toml
+Creds: config
+
+alice: is up
+eve: is up
+
+alice: reports node_roles is 4
+eve: reports node_roles is 1
+
+### Javascript test invocation
+eve: js-script ./js_scripts/0017-proof_precheck_timeout.js return is equal to 1 within 120 seconds
