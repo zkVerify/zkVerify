@@ -1,0 +1,26 @@
+Description: Testing that the validators import the blocks with a deadline on their execution, and that a validator leaving out the blocks exceeding its deadline catches up when their fork is ahead
+Network: ./network_defs/import_deadline.toml
+Creds: config
+
+alice: is up
+bob: is up
+dave: is up
+charlie: is up
+
+# The blocks are imported with a deadline
+alice: log line contains "outcome=imported" within 60 seconds
+
+# Charlie cannot execute any block within its deadline: it leaves them out...
+charlie: log line contains "Deferring block" within 60 seconds
+# ...until their fork is ahead, then it executes them with the retry deadline
+charlie: log line contains "executing it again" within 120 seconds
+charlie: log line contains "is executed: importing it" within 120 seconds
+
+# Nobody is left behind and the chain is finalized
+charlie: reports block height is at least 20 within 300 seconds
+alice: reports substrate_block_height{status="finalized"} is at least 10 within 300 seconds
+charlie: reports substrate_block_height{status="finalized"} is at least 10 within 300 seconds
+
+# The other validators never exceed the default deadline
+alice: count of log lines containing "Deferring block" is 0 within 5 seconds
+bob: count of log lines containing "Deferring block" is 0 within 5 seconds

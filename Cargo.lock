@@ -13502,8 +13502,6 @@ dependencies = [
 [[package]]
 name = "sc-executor-wasmtime"
 version = "0.43.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "825b33fc35931913d1308797321d65b4ef5eedd6b412af920c92d67d352dd388"
 dependencies = [
  "anyhow",
  "log",
@@ -13514,6 +13512,7 @@ dependencies = [
  "sp-runtime-interface",
  "sp-wasm-interface",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]
@@ -19585,6 +19584,8 @@ dependencies = [
  "sc-consensus-grandpa-rpc",
  "sc-consensus-slots",
  "sc-executor",
+ "sc-executor-common",
+ "sc-executor-wasmtime",
  "sc-keystore",
  "sc-network",
  "sc-network-common",
@@ -19633,6 +19634,7 @@ dependencies = [
  "tracing-gum",
  "verifier-precheck-runtime-api",
  "vk-hash",
+ "wat",
  "zkv-benchmarks",
  "zkv-runtime",
 ]
