@@ -28,6 +28,7 @@ sc-client-db = { workspace = true }
 sc-consensus = { workspace = true }
 sc-consensus-slots = { workspace = true }
 sc-executor = { workspace = true }
+sc-executor-wasmtime = { workspace = true }
 sc-network = { workspace = true }
 sc-network-common = { workspace = true }
 sc-network-sync = { workspace = true }
@@ -138,6 +139,8 @@ sc-rpc = { workspace = true }
 sc-rpc-spec-v2 = { workspace = true }
 
 [dev-dependencies]
+sc-executor-common = { workspace = true, default-features = true }
+wat = { workspace = true }
 test-client = { path = "../test/client" }
 node-subsystem-test-helpers = { path = "../test/subsystem-helpers" }
 sp-tracing = { workspace = true }

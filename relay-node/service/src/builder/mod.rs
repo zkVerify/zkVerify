@@ -131,6 +131,8 @@ pub struct NewFullParams<OverseerGenerator: OverseerGen> {
     pub collator_protocol_hold_off: Option<Duration>,
     /// Pre-check the verifier extrinsics in a sandbox before admitting them in the pool.
     pub proof_precheck: Option<crate::precheck::ProofPrecheckParams>,
+    /// Put a deadline on the execution of the imported blocks.
+    pub import_deadline: Option<crate::import_deadline::ImportDeadlineConfig>,
 }
 
 pub struct NewFull {
@@ -199,6 +201,11 @@ where
         mut config: Configuration,
         mut params: NewFullParams<OverseerGenerator>,
     ) -> Result<ServiceBuilder<OverseerGenerator, Network>, Error> {
+        if params.import_deadline.is_some() {
+            // Before any runtime is compiled: only the runtimes compiled afterwards can be
+            // interrupted.
+            sc_executor_wasmtime::deadline::enable();
+        }
         let basics = new_partial_basics(&mut config, params.telemetry_worker_handle.clone())?;
 
         let prometheus_registry = config.prometheus_registry().cloned();
@@ -224,6 +231,7 @@ where
         let partial_components = new_partial(
             &mut config,
             params.proof_precheck.take(),
+            params.import_deadline.take(),
             basics,
             select_chain,
         )?;
@@ -285,6 +293,7 @@ where
                     invulnerable_ah_collators,
                     collator_protocol_hold_off,
                     proof_precheck: _,
+                    import_deadline: _,
                 },
             partial_components:
                 sc_service::PartialComponents {

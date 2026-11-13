@@ -1,0 +1,31 @@
+# Network definition: four validators, all of them importing the blocks with a deadline on their
+# execution (the default for validators). Charlie has a deadline so short that no block can be
+# executed in time: it leaves out the blocks of the others until their fork is ahead of its best
+# block, and then executes them with the longer retry deadline.
+# To spawn the network described in this file (from e2e-tests folder)
+#     bin/zombienet-linux-x64 -p native spawn ./network_defs/import_deadline.toml
+# Additional debug information are printed to the console by setting the env var DEBUG:
+#     DEBUG=zombie* zombienet -p native spawn ./network_defs/import_deadline.toml
+
+[relaychain]
+default_command = "zkv-relay"
+default_args = ["-limport-deadline=debug"]
+
+chain = "volta-local"
+
+[[relaychain.nodes]]
+name = "alice"
+validator = true
+
+[[relaychain.nodes]]
+name = "bob"
+validator = true
+
+[[relaychain.nodes]]
+name = "dave"
+validator = true
+
+[[relaychain.nodes]]
+name = "charlie"
+validator = true
+args = ["--block-import-timeout-ms=1", "--block-import-defer-lead=2"]

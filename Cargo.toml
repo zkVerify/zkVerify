@@ -51,6 +51,7 @@ members = [
     "patches/cumulus/client/relay-chain-minimal-node",
     "patches/polkadot/node/core/candidate-validation",
     "patches/polkadot/node/core/pvf/common",
+    "patches/substrate/client/executor/wasmtime",
 ]
 
 exclude = ["utils/generate-bags/node-runtime"]
@@ -105,6 +106,10 @@ sc-cli = { version = "0.57.0", default-features = false }
 sc-executor = { version = "0.47.0" }
 sc-executor-common = { version = "0.43.0", default-features = false }
 sc-executor-wasmtime = { version = "0.43.0", default-features = false }
+sc-allocator = { version = "35.0.0", default-features = false }
+sp-wasm-interface = { version = "24.0.0", default-features = false }
+wasmtime = { version = "35.0.0", default-features = false }
+rustix = { version = "1.0.3", default-features = false }
 sc-network = { version = "0.55.1" }
 sc-service = { version = "0.56.0", default-features = false }
 sc-telemetry = { version = "30.0.0" }
@@ -380,6 +385,7 @@ cumulus-relay-chain-inprocess-interface = { path = "patches/cumulus/client/relay
 cumulus-relay-chain-minimal-node = { path = "patches/cumulus/client/relay-chain-minimal-node" }
 polkadot-node-core-candidate-validation = { path = "patches/polkadot/node/core/candidate-validation" }
 polkadot-node-core-pvf-common = { path = "patches/polkadot/node/core/pvf/common" }
+sc-executor-wasmtime = { path = "patches/substrate/client/executor/wasmtime" }
 substrate-wasm-builder = { path = "patches/substrate/utils/wasm-builder" }
 
 [profile.release]
