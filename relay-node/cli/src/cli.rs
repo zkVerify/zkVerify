@@ -64,15 +64,26 @@ pub enum Subcommand {
     PrecheckWorker,
 }
 
-/// When to pre-check the verifier extrinsics in a sandbox before admitting them in the pool.
+/// When to run a precheck, before pool admission or on block import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum ProofPrecheckMode {
-    /// Only on validators: the nodes that author blocks.
+pub enum PrecheckMode {
+    /// Only on validators: the nodes that author blocks and that the chain relies on to progress.
     Auto,
     /// Always.
     On,
     /// Never.
     Off,
+}
+
+impl PrecheckMode {
+    /// The precheck runs on a node with the given role.
+    pub fn enabled(self, is_authority: bool) -> bool {
+        match self {
+            Self::Auto => is_authority,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
 }
 
 #[allow(missing_docs)]
@@ -131,8 +142,8 @@ pub struct RunCmd {
     /// Verify the proofs contained in the extrinsics in a sandboxed worker process, under a time
     /// limit, before admitting them in the transaction pool: extrinsics that exceed the limit are
     /// rejected, so that they never reach a block authored by this node.
-    #[arg(long, value_enum, default_value_t = ProofPrecheckMode::Auto)]
-    pub proof_precheck: ProofPrecheckMode,
+    #[arg(long, value_enum, default_value_t = PrecheckMode::Auto)]
+    pub proof_precheck: PrecheckMode,
 
     /// The maximum time, in milliseconds, to verify all the proofs contained in an extrinsic
     /// during the pre-check.
@@ -145,6 +156,38 @@ pub struct RunCmd {
     /// The number of proof pre-check worker processes.
     #[arg(long, default_value_t = service::precheck::PrecheckConfig::DEFAULT_WORKERS)]
     pub proof_precheck_workers: usize,
+
+    /// Interrupt the execution of a block coming from the network when it exceeds a time limit:
+    /// the block is left out until its fork is ahead of the best block of this node. Only the
+    /// time spent in the runtime (wasm) code is interrupted.
+    #[arg(long, value_enum, default_value_t = PrecheckMode::Auto)]
+    pub block_import_deadline: PrecheckMode,
+
+    /// The maximum time, in milliseconds, to execute an imported block.
+    #[arg(
+        long,
+        default_value_t =
+            service::import_deadline::ImportDeadlineConfig::DEFAULT_TIMEOUT.as_millis() as u64
+    )]
+    pub block_import_timeout_ms: u64,
+
+    /// The maximum time, in milliseconds, to execute an imported block that already exceeded
+    /// the limit, or that comes from the initial sync.
+    #[arg(
+        long,
+        default_value_t =
+            service::import_deadline::ImportDeadlineConfig::DEFAULT_RETRY_TIMEOUT.as_millis() as u64
+    )]
+    pub block_import_retry_timeout_ms: u64,
+
+    /// How many blocks the fork of a block left out for exceeding the time limit should be ahead
+    /// of the best block of this node to execute it again.
+    #[arg(
+        long,
+        default_value_t = service::import_deadline::ImportDeadlineConfig::DEFAULT_DEFER_LEAD,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub block_import_defer_lead: u32,
 }
 
 #[allow(missing_docs)]
