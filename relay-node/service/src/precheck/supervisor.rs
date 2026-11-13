@@ -28,7 +28,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use verifier_precheck_runtime_api::PrecheckInput;
 
@@ -65,7 +65,8 @@ pub enum Outcome {
     Unavailable(String),
 }
 
-type Queued = (Job, oneshot::Sender<Outcome>);
+/// A job, its reply channel and when it was queued.
+type Queued = (Job, oneshot::Sender<Outcome>, Instant);
 
 /// Handle to the worker pool.
 pub struct Precheck {
@@ -91,7 +92,7 @@ impl Precheck {
     /// Run the job in a worker.
     pub async fn check(&self, job: Job) -> Outcome {
         let (tx, rx) = oneshot::channel();
-        if self.queue.send((job, tx)).is_err() {
+        if self.queue.send((job, tx, Instant::now())).is_err() {
             return Outcome::Unavailable("no dispatcher".into());
         }
         rx.await
@@ -106,13 +107,29 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
             Ok(rx) => rx.recv(),
             Err(_) => return,
         };
-        let Ok((job, reply)) = next else { return };
+        let Ok((job, reply, queued_at)) = next else {
+            return;
+        };
+        let started = Instant::now();
+        let spawn = worker.is_none();
+        let load = worker
+            .as_ref()
+            .map_or(true, |w| w.loaded.as_ref() != Some(&job.code_hash));
         let mut outcome = run(&config, &mut worker, &job);
         if matches!(outcome, Outcome::Unavailable(_)) && worker.is_none() {
             // The idle worker could have died for reasons unrelated to this job: retry once
             // with a fresh one.
             outcome = run(&config, &mut worker, &job);
         }
+        log::debug!(
+            target: LOG_TARGET,
+            "precheck-stat kind=dispatch thread={:?} jobs={} queue_us={} run_us={} spawn={spawn} \
+             load={load} outcome={outcome:?}",
+            std::thread::current().name().unwrap_or_default(),
+            job.inputs.len(),
+            started.saturating_duration_since(queued_at).as_micros(),
+            started.elapsed().as_micros(),
+        );
         let _ = reply.send(outcome);
     }
 }

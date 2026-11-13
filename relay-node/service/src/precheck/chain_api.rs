@@ -28,7 +28,10 @@ use sp_runtime::{
     traits::{Block as BlockT, NumberFor},
     transaction_validity::{InvalidTransaction, TransactionSource, TransactionValidity},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use verifier_precheck_runtime_api::{VerifierPrecheckApi, PRECHECK_TIMEOUT, PRECHECK_TRAPPED};
 
 type Hash = <Block as BlockT>::Hash;
@@ -67,6 +70,34 @@ impl PrecheckChainApi {
             return None;
         }
         self.prepare(at, uxt)
+    }
+
+    /// Pre-check `uxt`, if it contains any verification work, and combine the outcome with the
+    /// stock `validity`. `path` names the caller, for the statistics.
+    async fn precheck(
+        &self,
+        at: Hash,
+        source: TransactionSource,
+        path: &str,
+        validity: TransactionValidity,
+        uxt: &Extrinsic,
+    ) -> TransactionValidity {
+        let start = Instant::now();
+        let Some(job) = self.job(at, &validity, uxt) else {
+            return validity;
+        };
+        let prepared = start.elapsed();
+        let jobs = job.inputs.len();
+        let outcome = self.precheck.check(job).await;
+        log::debug!(
+            target: LOG_TARGET,
+            "precheck-stat kind=tx tx={:?} at={at:?} source={source:?} path={path} jobs={jobs} \
+             prepare_us={} total_us={} outcome={outcome:?}",
+            self.inner.hash_and_length(uxt).0,
+            prepared.as_micros(),
+            start.elapsed().as_micros(),
+        );
+        self.apply(validity, uxt, outcome)
     }
 
     /// Build the pre-check job for `uxt` at `at`. `None` if there's nothing to check.
@@ -180,10 +211,11 @@ impl ChainApi for PrecheckChainApi {
             .inner
             .validate_transaction(at, source, uxt.clone(), validation_priority)
             .await?;
-        Ok(match self.job(at, &validity, &uxt) {
-            None => validity,
-            Some(job) => self.apply(validity, &uxt, self.precheck.check(job).await),
-        })
+        let path = match validation_priority {
+            ValidateTransactionPriority::Submitted => "submitted",
+            ValidateTransactionPriority::Maintained => "maintained",
+        };
+        Ok(self.precheck(at, source, path, validity, &uxt).await)
     }
 
     fn validate_transaction_blocking(
@@ -195,14 +227,9 @@ impl ChainApi for PrecheckChainApi {
         let validity = self
             .inner
             .validate_transaction_blocking(at, source, uxt.clone())?;
-        Ok(match self.job(at, &validity, &uxt) {
-            None => validity,
-            Some(job) => self.apply(
-                validity,
-                &uxt,
-                futures::executor::block_on(self.precheck.check(job)),
-            ),
-        })
+        Ok(futures::executor::block_on(
+            self.precheck(at, source, "blocking", validity, &uxt),
+        ))
     }
 
     fn block_id_to_number(
