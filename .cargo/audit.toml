@@ -55,6 +55,22 @@ ignore = [
     # memory64 to be enabled. Substrate runtime Wasm blobs are compiled for wasm32 and are
     # governance-controlled (not attacker-supplied). PVF validation only runs Wasm from registered
     # parachains. This is a DoS (panic), not a sandbox escape. Unaffected in practice.
+    "RUSTSEC-2026-0566", # wasmtime v35.0.0 — wasmtime-wasi unbounded memory via empty writes.
+    "RUSTSEC-2026-0571", # wasmtime v35.0.0 — wasmtime-wasi-http unbounded heap with HTTP/2.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0566 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5m8g-xhq4-4h93
+    # https://rustsec.org/advisories/RUSTSEC-2026-0571 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-f8mm-ggr3-89wh
+    # Both live in the WASI host crates (AsyncWriteStream in wasmtime-wasi, outgoing bodies in
+    # wasmtime-wasi-http). Neither crate is in Cargo.lock (see RUSTSEC-2026-0020/-0021): wasmtime
+    # is only used by sc-executor-wasmtime to run runtime/PVF blobs, with no WASI. Unaffected.
+    "RUSTSEC-2026-0569", # wasmtime v35.0.0 — panic in `Caller::get_module_export`.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0569 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hj27-mpw9-ff4c
+    # Only reachable when the embedder calls `Caller::get_module_export`. The only wasmtime
+    # dependents (sc-executor-wasmtime 0.43.0, sp-wasm-interface 24.0.0) never call it (they use
+    # `Instance::get_export` / `Caller::get_export`). Fixed only in wasmtime >= 36.0.21, which
+    # polkadot-sdk stable2512 cannot use. Unaffected.
     "RUSTSEC-2026-0095", # CRITICAL — Winch sandbox-escaping memory access.
     # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-4w5r-mg47-r5m2
     # Winch backend only — we use Cranelift. Unaffected.
@@ -160,7 +176,7 @@ ignore = [
     # MODERATE severity DoS via crafted DNS messages with many records triggering quadratic name
     # compression. v0.24.4 comes from libp2p-dns -> hickory-resolver (polkadot-sdk via
     # sc-telemetry -> libp2p 0.54.1). v0.25.2 comes from litep2p -> hickory-resolver
-    # (polkadot-sdk via sc-network -> litep2p 0.9.5). Fix is in 0.26.1; no patched 0.24.x or
+    # (polkadot-sdk via sc-network -> litep2p 0.13.3). Fix is in 0.26.1; no patched 0.24.x or
     # 0.25.x exists, and parent crates are pinned by polkadot-sdk stable2512.
     "RUSTSEC-2026-0118", # hickory-proto v0.25.2 — NSEC3 closest-encloser proof validation unbounded loop.
     # https://rustsec.org/advisories/RUSTSEC-2026-0118 ->
@@ -170,6 +186,54 @@ ignore = [
     # has only `futures-io` and `std` features enabled — no DNSSEC features are active
     # (`cargo tree -p hickory-proto@0.25.2 -e features` confirms this). The DNSSEC validation
     # code is not compiled, so the vulnerable code path is unreachable. Unaffected.
+    "RUSTSEC-2026-0504", # hickory-proto v0.25.2 — inverted NSEC3 comparison in DNSSEC validation.
+    "RUSTSEC-2026-0505", # hickory-proto v0.24.4/v0.25.2 — NSEC3 owner names not checked against zone.
+    "RUSTSEC-2026-0511", # hickory-proto v0.24.4/v0.25.2 — NXDOMAIN accepted for empty non-terminal.
+    "RUSTSEC-2026-0512", # hickory-proto v0.24.4/v0.25.2 — unrelated signed RRset accepted as answer.
+    "RUSTSEC-2026-0530", # hickory-proto v0.24.4/v0.25.2 — parent-side NSEC accepted at zone cut.
+    "RUSTSEC-2026-0531", # hickory-proto v0.24.4/v0.25.2 — child-side NSEC/NSEC3 accepted as no-DS.
+    "RUSTSEC-2026-0532", # hickory-proto v0.25.2 — parent-side NSEC3 accepted at zone cut.
+    "RUSTSEC-2026-0514", # hickory-resolver v0.24.4/v0.25.2 — lookups return DNSSEC-bogus records.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0504 / -0505 / -0511 / -0512 / -0514 / -0530 /
+    # -0531 / -0532
+    # All are DNSSEC validation bugs (no patched hickory-proto exists; the fix lives in hickory-net
+    # 0.26.2). Same chains as RUSTSEC-2026-0119, pinned by polkadot-sdk stable2512. DNSSEC is not
+    # compiled in: `cargo tree -i hickory-proto@<v> -f '{p} [{f}]'` shows only
+    # [futures-io,std,tokio] for 0.25.2 and [mdns,socket2,tokio,tokio-runtime] for 0.24.4, and
+    # hickory-resolver has no dnssec* feature either, so no validation is ever performed. Unaffected.
+    "RUSTSEC-2026-0549", # hickory-proto v0.25.2 — NSEC3 NODATA at apex accepted without match.
+    "RUSTSEC-2026-0550", # hickory-proto v0.24.4/v0.25.2 — unsigned NSEC/NSEC3 used in denial proof.
+    "RUSTSEC-2026-0551", # hickory-proto v0.24.4/v0.25.2 — non-IN class records marked secure.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0549 / -0550 / -0551
+    # More DNSSEC validation bugs, same as the group above: no hickory-proto release is patched
+    # (fix lives in hickory-net 0.26.2), chains are pinned by polkadot-sdk stable2512, and DNSSEC
+    # validation is not compiled in for either version. Unaffected.
+    "RUSTSEC-2026-0487", # hickory-proto v0.24.4/v0.25.2 — panic on malformed SVCB `alpn` text.
+    "RUSTSEC-2026-0489", # hickory-proto v0.24.4/v0.25.2 — panic on lone quote in SVCB param text.
+    "RUSTSEC-2026-0490", # hickory-proto v0.24.4/v0.25.2 — zone file lexer panics on 4096+ char token.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0487 / -0489 / -0490
+    # Only affect parsing records/zone files from text; wire-format decoding is not affected. The
+    # text parser (`hickory_proto::serialize::txt`) is behind the `text-parsing` feature, which is
+    # not enabled for either version (see above): the affected code is not compiled. Unaffected.
+    "RUSTSEC-2026-0491", # hickory-proto v0.24.4/v0.25.2 — memory amplification from header counts.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0491
+    # Wire decoding pre-allocates `Vec::with_capacity(header_count)`, so a small packet claiming
+    # 65535 records makes the decoder reserve ~18 MB before failing. Fix is in 0.26.2; same
+    # polkadot-sdk-pinned chains as RUSTSEC-2026-0119, so no update path. This code IS reachable:
+    # - v0.25.2 (litep2p, default backend): decodes responses from the host's configured resolver
+    #   when resolving /dns multiaddrs. litep2p's own mDNS uses `simple-dns`, not hickory.
+    # - v0.24.4 (libp2p 0.54.1): libp2p-dns for telemetry / `--network-backend libp2p`, and
+    #   libp2p-mdns (LAN multicast) only with the libp2p backend and mDNS on (not --dev/--no-mdns).
+    # Accepted risk: the allocation is transient (freed as soon as decoding fails) and per packet,
+    # so it cannot accumulate; triggering it needs a malicious upstream DNS resolver, on-path
+    # spoofing, or LAN access with the non-default libp2p backend + mDNS.
+    "RUSTSEC-2026-0525", # libp2p-quic v0.11.1 — remote panic on cert expiry during QUIC handshake.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0525 ->
+    # https://github.com/libp2p/rust-libp2p/pull/6525
+    # Stale lockfile entry: libp2p-quic is only reachable via libp2p 0.54.1's optional `quic`
+    # feature, which we do not enable (see RUSTSEC-2026-0382). `cargo tree -i libp2p-quic@0.11.1`
+    # reports "nothing to print" even with --target all --edges all. Fix is in 0.13.1, which
+    # libp2p 0.54.1 cannot use.
     "RUSTSEC-2026-0186", # memmap2 v0.5.10 — unchecked pointer offset in advise/flush range functions.
     # https://rustsec.org/advisories/RUSTSEC-2026-0186
     # Unsoundness: out-of-bounds offset/len passed to advise_range/flush_range/flush_async_range/
@@ -346,6 +410,36 @@ ignore = [
     # Requires the same context to be used for both streaming and one-shot calls. In the zstd
     # crate, the one-shot `bulk::Decompressor` owns its own `DCtx` that never streams, and the
     # streaming Encoder/Decoder own separate contexts; callers do not use dictionaries. Unaffected.
+    "RUSTSEC-2026-0574", # heapless v0.8.0 — UAF in `SortedLinkedList` `FindMutView::pop` (unsound).
+    "RUSTSEC-2026-0575", # heapless v0.8.0 — `spsc` `peek` uses Relaxed ordering (unsound).
+    "RUSTSEC-2026-0576", # heapless v0.8.0 — `IndexMap::truncate` breaks indices (unsound).
+    "RUSTSEC-2026-0577", # heapless v0.8.0 — panicking element `Drop` breaks invariants (unsound).
+    "RUSTSEC-2026-0578", # heapless v0.8.0 — `SortedLinkedList::zeroize` breaks invariants (unsound).
+    "RUSTSEC-2026-0579", # heapless v0.8.0 — `Deque::try_from` broken when full (unsound).
+    "RUSTSEC-2026-0580", # heapless v0.8.0 — treiber stack race in `pool` allocators (unsound).
+    "RUSTSEC-2026-0581", # heapless v0.8.0 — `Deque::make_contiguous` OOB write (unsound).
+    "RUSTSEC-2026-0582", # heapless v0.8.0 — `IndexMap::insert` at u16::MAX entries (unsound).
+    # All the heapless CVEs *will* be removed before the next release, which will bump this dependency
+    # the
+    # https://rustsec.org/advisories/RUSTSEC-2026-0574 / -0575 / -0576 / -0577 / -0578 / -0579 /
+    # -0580 / -0581 / -0582
+    # Chain: pallet-tee-verifier / tee-verifier v0.2.0 -> serde-json-core 0.6.0 -> heapless 0.8.0
+    # (`heapless` feature turned on by tee-verifier). Fix is heapless >= 0.9.4, which needs
+    # serde-json-core 0.7 in both this workspace and tee-verifier (a new tee-verifier release).
+    # Every advisory names specific APIs: Deque, IndexMap, SortedLinkedList, spsc, HistoryBuf,
+    # the pool allocators, and `vec::IntoIter::drop` with panicking element destructors. The only
+    # heapless types used are `String` and `Vec<u8>` (serde-json-core ser/de and tee-verifier's
+    # `to_vec` of the TCB info); `u8` has no destructor, and nothing builds an IntoIter. None of the
+    # affected functions is called. Unaffected.
+    "RUSTSEC-2026-0620", # curve25519-dalek v4.1.3 — wrong scalar mul in the AVX-512 backend.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0620 ->
+    # https://github.com/dalek-cryptography/curve25519-dalek/issues/934
+    # Pulled in by polkadot-sdk (ed25519-dalek, schnorrkel, x25519-dalek, ed25519-zebra, litep2p,
+    # libp2p-noise); fix is in 5.1.0, which none of them can use. In 4.0.0-4.1.3 the AVX-512 code is
+    # gated on `cfg(nightly)`, which build.rs sets only when compiled with a nightly rustc. We build
+    # on stable (release images use rust:1-bookworm; nightly is used only by the udeps job, which
+    # ships no binary), so only the serial/AVX2 backends exist, and they are unaffected. The runtime
+    # is wasm32, which is not x86_64 anyway. Unaffected.
 ]
 informational_warnings = ["unmaintained", "yanked"]
 
