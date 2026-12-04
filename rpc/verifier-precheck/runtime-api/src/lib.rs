@@ -36,6 +36,9 @@ pub const VERIFY_METHOD: &str = "VerifierPrecheckApi_verify";
 pub const PRECHECK_TIMEOUT: u8 = 200;
 /// `InvalidTransaction::Custom` code used when the pre-check traps.
 pub const PRECHECK_TRAPPED: u8 = 201;
+/// `UnknownTransaction::Custom` code used when the pre-check is overloaded: the extrinsic is
+/// dropped without being banned, so it can be submitted again later.
+pub const PRECHECK_BUSY: u8 = 202;
 
 sp_api::decl_runtime_apis! {
     #[api_version(1)]
