@@ -56,6 +56,10 @@ pub struct PrecheckConfig {
     pub timeout: Duration,
     /// The number of worker processes, i.e. how many extrinsics are pre-checked in parallel.
     pub workers: usize,
+    /// How many extrinsics may wait for a worker: more are rejected as busy.
+    pub queue_capacity: usize,
+    /// How long an extrinsic may wait for a worker before it's rejected as busy.
+    pub max_queue_wait: Duration,
     /// The program to run as worker and its arguments.
     pub worker_command: (PathBuf, Vec<String>),
     /// Where the workers cache the compiled runtimes.
@@ -70,8 +74,11 @@ impl PrecheckConfig {
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2000);
     /// The default number of workers.
     pub const DEFAULT_WORKERS: usize = 2;
+    /// The default queue capacity.
+    pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
 
-    /// Run the workers as `<current executable> precheck-worker`.
+    /// Run the workers as `<current executable> precheck-worker`. An extrinsic may wait for a
+    /// worker as long as it may run.
     pub fn with_current_exe(
         timeout: Duration,
         workers: usize,
@@ -81,6 +88,8 @@ impl PrecheckConfig {
         Ok(Self {
             timeout,
             workers,
+            queue_capacity: Self::DEFAULT_QUEUE_CAPACITY,
+            max_queue_wait: timeout,
             worker_command: (
                 std::env::current_exe()?,
                 vec![WORKER_SUBCOMMAND.to_string()],
@@ -139,9 +148,11 @@ pub fn new_transaction_pool(
 ) -> TransactionPoolHandle<Block, FullClient> {
     log::info!(
         target: LOG_TARGET,
-        "Pre-checking the verifier extrinsics: {} workers, {:?} timeout",
+        "Pre-checking the verifier extrinsics: {} workers, {:?} timeout, {} queued at most for {:?}",
         params.config.workers,
-        params.config.timeout
+        params.config.timeout,
+        params.config.queue_capacity,
+        params.config.max_queue_wait,
     );
     let api = Arc::new(PrecheckChainApi::new(
         FullChainApi::new(client.clone(), prometheus, &spawner),

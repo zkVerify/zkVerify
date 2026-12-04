@@ -25,7 +25,7 @@ use std::{
     io::BufReader,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -63,6 +63,8 @@ pub enum Outcome {
     Crashed,
     /// The pre-check could not run (e.g. the worker cannot start).
     Unavailable(String),
+    /// The job wasn't run: the queue was full, or the job waited too long for a worker.
+    Busy,
 }
 
 /// A job, its reply channel and when it was queued.
@@ -70,13 +72,13 @@ type Queued = (Job, oneshot::Sender<Outcome>, Instant);
 
 /// Handle to the worker pool.
 pub struct Precheck {
-    queue: Sender<Queued>,
+    queue: SyncSender<Queued>,
 }
 
 impl Precheck {
     /// Start `config.workers` dispatcher threads. The worker processes are spawned lazily.
     pub fn new(config: PrecheckConfig) -> Self {
-        let (queue, rx) = mpsc::channel::<Queued>();
+        let (queue, rx) = mpsc::sync_channel::<Queued>(config.queue_capacity.max(1));
         let rx = Arc::new(Mutex::new(rx));
         for i in 0..config.workers.max(1) {
             let rx = rx.clone();
@@ -89,11 +91,15 @@ impl Precheck {
         Self { queue }
     }
 
-    /// Run the job in a worker.
+    /// Run the job in a worker, or give up with [`Outcome::Busy`] if the queue is full.
     pub async fn check(&self, job: Job) -> Outcome {
         let (tx, rx) = oneshot::channel();
-        if self.queue.send((job, tx, Instant::now())).is_err() {
-            return Outcome::Unavailable("no dispatcher".into());
+        match self.queue.try_send((job, tx, Instant::now())) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Outcome::Busy,
+            Err(TrySendError::Disconnected(_)) => {
+                return Outcome::Unavailable("no dispatcher".into())
+            }
         }
         rx.await
             .unwrap_or_else(|_| Outcome::Unavailable("dispatcher stopped".into()))
@@ -111,6 +117,18 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
             return;
         };
         let started = Instant::now();
+        let waited = started.saturating_duration_since(queued_at);
+        if waited > config.max_queue_wait || reply.is_canceled() {
+            log::debug!(
+                target: LOG_TARGET,
+                "precheck-stat kind=shed thread={:?} jobs={} queue_us={}",
+                std::thread::current().name().unwrap_or_default(),
+                job.inputs.len(),
+                waited.as_micros(),
+            );
+            let _ = reply.send(Outcome::Busy);
+            continue;
+        }
         let spawn = worker.is_none();
         let load = worker
             .as_ref()
@@ -127,7 +145,7 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
              load={load} outcome={outcome:?}",
             std::thread::current().name().unwrap_or_default(),
             job.inputs.len(),
-            started.saturating_duration_since(queued_at).as_micros(),
+            waited.as_micros(),
             started.elapsed().as_micros(),
         );
         let _ = reply.send(outcome);
@@ -266,6 +284,8 @@ mod tests {
         PrecheckConfig {
             timeout,
             workers: 1,
+            queue_capacity: 16,
+            max_queue_wait: Duration::from_secs(60),
             worker_command: ("sh".into(), vec!["-c".into(), script]),
             cache_path: None,
             default_heap_pages: None,
@@ -342,5 +362,43 @@ mod tests {
             Duration::from_secs(1),
         ));
         assert!(matches!(check(&precheck), Outcome::Unavailable(_)));
+    }
+
+    #[test]
+    fn shed_jobs_that_waited_too_long() {
+        let mut config = config(
+            format!("printf '{LOADED}'; sleep 30"),
+            Duration::from_millis(500),
+        );
+        config.max_queue_wait = Duration::from_millis(50);
+        let precheck = Precheck::new(config);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| check(&precheck));
+            std::thread::sleep(Duration::from_millis(100));
+            // Waits for the first job to time out: longer than `max_queue_wait`.
+            assert_eq!(check(&precheck), Outcome::Busy);
+            assert_eq!(first.join().expect("no panic"), Outcome::Timeout);
+        });
+    }
+
+    #[test]
+    fn be_busy_when_the_queue_is_full() {
+        let mut config = config(
+            format!("printf '{LOADED}'; sleep 30"),
+            Duration::from_secs(1),
+        );
+        config.queue_capacity = 1;
+        let precheck = Precheck::new(config);
+        std::thread::scope(|s| {
+            let running = s.spawn(|| check(&precheck));
+            std::thread::sleep(Duration::from_millis(100));
+            let queued = s.spawn(|| check(&precheck));
+            std::thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            assert_eq!(check(&precheck), Outcome::Busy);
+            assert!(start.elapsed() < Duration::from_millis(100));
+            assert_eq!(running.join().expect("no panic"), Outcome::Timeout);
+            assert_eq!(queued.join().expect("no panic"), Outcome::Timeout);
+        });
     }
 }

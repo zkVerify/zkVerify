@@ -26,13 +26,18 @@ use sp_core::storage::{well_known_keys, StorageKey};
 use sp_runtime::{
     generic::BlockId,
     traits::{Block as BlockT, NumberFor},
-    transaction_validity::{InvalidTransaction, TransactionSource, TransactionValidity},
+    transaction_validity::{
+        InvalidTransaction, TransactionSource, TransactionValidity, TransactionValidityError,
+        UnknownTransaction,
+    },
 };
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use verifier_precheck_runtime_api::{VerifierPrecheckApi, PRECHECK_TIMEOUT, PRECHECK_TRAPPED};
+use verifier_precheck_runtime_api::{
+    VerifierPrecheckApi, PRECHECK_BUSY, PRECHECK_TIMEOUT, PRECHECK_TRAPPED,
+};
 
 type Hash = <Block as BlockT>::Hash;
 type Extrinsic = <Block as BlockT>::Extrinsic;
@@ -73,12 +78,14 @@ impl PrecheckChainApi {
     }
 
     /// Pre-check `uxt`, if it contains any verification work, and combine the outcome with the
-    /// stock `validity`. `path` names the caller, for the statistics.
+    /// stock `validity`. `path` names the caller, for the statistics; `maintained` tells if `uxt`
+    /// is already in the pool.
     async fn precheck(
         &self,
         at: Hash,
         source: TransactionSource,
         path: &str,
+        maintained: bool,
         validity: TransactionValidity,
         uxt: &Extrinsic,
     ) -> TransactionValidity {
@@ -97,7 +104,7 @@ impl PrecheckChainApi {
             prepared.as_micros(),
             start.elapsed().as_micros(),
         );
-        self.apply(validity, uxt, outcome)
+        self.apply(validity, uxt, outcome, maintained)
     }
 
     /// Build the pre-check job for `uxt` at `at`. `None` if there's nothing to check.
@@ -172,26 +179,43 @@ impl PrecheckChainApi {
         validity: TransactionValidity,
         uxt: &Extrinsic,
         outcome: Outcome,
+        maintained: bool,
     ) -> TransactionValidity {
-        let reject = |code: u8| {
-            log::info!(
-                target: LOG_TARGET,
-                "rejecting extrinsic {:?}: {outcome:?}",
-                self.inner.hash_and_length(uxt).0
-            );
-            Err(InvalidTransaction::Custom(code).into())
-        };
-        match outcome {
-            // Proofs that fail quickly are admitted: they are included and pay their fee.
-            Outcome::Valid | Outcome::Invalid(_) => validity,
-            Outcome::Trapped(_) => reject(PRECHECK_TRAPPED),
-            Outcome::Timeout | Outcome::Crashed => reject(PRECHECK_TIMEOUT),
-            Outcome::Unavailable(e) => {
-                // Fail open: the pre-check is an optimization for honest authors.
-                log::warn!(target: LOG_TARGET, "pre-check unavailable: {e}");
-                validity
-            }
+        if let Outcome::Unavailable(e) = &outcome {
+            log::warn!(target: LOG_TARGET, "pre-check unavailable: {e}");
         }
+        let Some(error) = rejection(&outcome, maintained) else {
+            return validity;
+        };
+        let hash = self.inner.hash_and_length(uxt).0;
+        if outcome == Outcome::Busy {
+            // Debug only: under a flood there's one per extrinsic.
+            log::debug!(target: LOG_TARGET, "dropping extrinsic {hash:?}: pre-check busy");
+        } else {
+            log::info!(target: LOG_TARGET, "rejecting extrinsic {hash:?}: {outcome:?}");
+        }
+        Err(error)
+    }
+}
+
+/// The error that rejects an extrinsic after the pre-check `outcome`, if any. `maintained`
+/// tells if the extrinsic is already in the pool.
+fn rejection(outcome: &Outcome, maintained: bool) -> Option<TransactionValidityError> {
+    match outcome {
+        // Proofs that fail quickly are admitted: they are included and pay their fee.
+        Outcome::Valid | Outcome::Invalid(_) => None,
+        Outcome::Trapped(_) => Some(InvalidTransaction::Custom(PRECHECK_TRAPPED).into()),
+        Outcome::Timeout | Outcome::Crashed => {
+            Some(InvalidTransaction::Custom(PRECHECK_TIMEOUT).into())
+        }
+        // Fail open: the pre-check could not run for reasons unrelated to the extrinsic.
+        Outcome::Unavailable(_) => None,
+        // Already in the pool: it passed the pre-check when it was submitted, keep it rather
+        // than let a flood evict the honest extrinsics.
+        Outcome::Busy if maintained => None,
+        // Fail closed, so a flood can't sneak slow proofs into our blocks, but don't ban: the
+        // extrinsic can be submitted again once the flood is over.
+        Outcome::Busy => Some(UnknownTransaction::Custom(PRECHECK_BUSY).into()),
     }
 }
 
@@ -211,11 +235,13 @@ impl ChainApi for PrecheckChainApi {
             .inner
             .validate_transaction(at, source, uxt.clone(), validation_priority)
             .await?;
-        let path = match validation_priority {
-            ValidateTransactionPriority::Submitted => "submitted",
-            ValidateTransactionPriority::Maintained => "maintained",
+        let (path, maintained) = match validation_priority {
+            ValidateTransactionPriority::Submitted => ("submitted", false),
+            ValidateTransactionPriority::Maintained => ("maintained", true),
         };
-        Ok(self.precheck(at, source, path, validity, &uxt).await)
+        Ok(self
+            .precheck(at, source, path, maintained, validity, &uxt)
+            .await)
     }
 
     fn validate_transaction_blocking(
@@ -228,7 +254,7 @@ impl ChainApi for PrecheckChainApi {
             .inner
             .validate_transaction_blocking(at, source, uxt.clone())?;
         Ok(futures::executor::block_on(
-            self.precheck(at, source, "blocking", validity, &uxt),
+            self.precheck(at, source, "blocking", false, validity, &uxt),
         ))
     }
 
@@ -257,5 +283,33 @@ impl ChainApi for PrecheckChainApi {
 
     fn tree_route(&self, from: Hash, to: Hash) -> Result<TreeRoute<Block>, Self::Error> {
         self.inner.tree_route(from, to)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_busy_submissions_without_banning_them() {
+        assert_eq!(
+            rejection(&Outcome::Busy, false),
+            Some(UnknownTransaction::Custom(PRECHECK_BUSY).into())
+        );
+    }
+
+    #[test]
+    fn keep_busy_extrinsics_already_in_the_pool() {
+        assert_eq!(rejection(&Outcome::Busy, true), None);
+    }
+
+    #[test]
+    fn ban_slow_proofs_even_when_already_in_the_pool() {
+        for maintained in [false, true] {
+            assert_eq!(
+                rejection(&Outcome::Timeout, maintained),
+                Some(InvalidTransaction::Custom(PRECHECK_TIMEOUT).into())
+            );
+        }
     }
 }
