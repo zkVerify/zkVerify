@@ -157,7 +157,9 @@ fn run(config: &PrecheckConfig, slot: &mut Option<Worker>, job: &Job) -> Outcome
         match res {
             Ok(Response::Loaded(Ok(()))) => worker.loaded = Some(job.code_hash.clone()),
             Ok(Response::Loaded(Err(e))) => {
-                return Outcome::Unavailable(format!("cannot load the runtime: {e}"))
+                // The worker dropped its previous runtime before trying this one.
+                worker.loaded = None;
+                return Outcome::Unavailable(format!("cannot load the runtime: {e}"));
             }
             res => {
                 log::warn!(target: LOG_TARGET, "worker failed to load the runtime: {res:?}");
