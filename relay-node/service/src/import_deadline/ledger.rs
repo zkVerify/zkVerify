@@ -79,6 +79,15 @@ where
 
     /// The import queue checks a block: `parent_known` tells if the client has its parent and
     /// `best` is the number of our best block.
+    ///
+    /// A deferred block is retried only when a descendant shows up, never when the block itself
+    /// is offered again, and that's enough even if the import queue drops its descendants when
+    /// they come in the same batch. The sync moves its cursor (`best_queued_number`) to the end
+    /// of a batch when it queues it, and doesn't move it back when the import answers
+    /// `MissingState`: its next request starts above the batch, so the descendants reach this
+    /// check as the first block of the following batches. Once the retry is imported, the next
+    /// block has an unknown parent for the client and the sync restarts from our best block,
+    /// downloading again what was dropped.
     pub(super) fn check(
         &mut self,
         hash: H,
