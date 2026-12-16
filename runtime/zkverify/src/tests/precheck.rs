@@ -73,18 +73,42 @@ fn sp1_register() -> RuntimeCall {
     })
 }
 
-fn tee_register() -> RuntimeCall {
-    RuntimeCall::SettlementTeePallet(pallet_verifiers::Call::register_vk {
-        vk: Box::new(pallet_tee_verifier::Vk::Nitro),
+/// A time, in ms, at which the TCB info and the certificates of the Intel quote are valid.
+const TEE_NOW: u64 = 1_769_092_187_000;
+
+/// A valid Intel quote, submitted along with its verification key.
+fn tee_submit() -> RuntimeCall {
+    macro_rules! resource {
+        ($name:literal) => {
+            include_bytes!(concat!(
+                "../../../../verifiers/tee/src/resources/intel/",
+                $name
+            ))
+            .to_vec()
+        };
+    }
+    let vk = pallet_tee_verifier::Vk::Intel {
+        tcb_response: resource!("valid_tcbinfo.json")
+            .try_into()
+            .expect("fits in a vk"),
+        certificates: resource!("valid_tcbinfo_certs.pem")
+            .try_into()
+            .expect("fits in a vk"),
+    };
+    RuntimeCall::SettlementTeePallet(pallet_verifiers::Call::submit_proof {
+        vk_or_hash: VkOrHash::from_vk(vk),
+        proof: Box::new(resource!("valid_quote.dat")),
+        pubs: Box::new(vec![]),
+        domain_id: None,
     })
+}
+
+fn tee_ca() -> pallet_crl::CaName<Runtime> {
+    b"Intel_SGX_Processor".to_vec().try_into().unwrap()
 }
 
 fn batch(calls: Vec<RuntimeCall>) -> RuntimeCall {
     RuntimeCall::Utility(pallet_utility::Call::batch { calls })
-}
-
-fn nitro_ca() -> pallet_crl::CaName<Runtime> {
-    b"AWS_Nitro".to_vec().try_into().unwrap()
 }
 
 #[test]
@@ -216,19 +240,19 @@ fn not_extract_from_disabled_verifier() {
 fn ship_the_tee_state() {
     let mut ext = test();
     let input = ext.execute_with(|| {
-        pallet_timestamp::Now::<Runtime>::put(1_700_000_000_000);
-        pallet_crl::Revoked::<Runtime>::insert(nitro_ca(), BoundedVec::default());
+        pallet_timestamp::Now::<Runtime>::put(TEE_NOW);
+        pallet_crl::Revoked::<Runtime>::insert(tee_ca(), BoundedVec::default());
 
-        let inputs = extract(&tee_register());
+        let inputs = extract(&tee_submit());
         assert_eq!(inputs.len(), 1);
         let state = &inputs[0].state;
         assert!(state.contains(&(
             pallet_timestamp::Now::<Runtime>::hashed_key().to_vec(),
-            1_700_000_000_000_u64.encode()
+            TEE_NOW.encode()
         )));
         assert!(state.contains(&(
-            pallet_crl::Revoked::<Runtime>::hashed_key_for(nitro_ca()),
-            pallet_crl::Revoked::<Runtime>::get(nitro_ca())
+            pallet_crl::Revoked::<Runtime>::hashed_key_for(tee_ca()),
+            pallet_crl::Revoked::<Runtime>::get(tee_ca())
                 .unwrap()
                 .encode()
         )));
