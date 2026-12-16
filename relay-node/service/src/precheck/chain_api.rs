@@ -32,6 +32,7 @@ use sp_runtime::{
     },
 };
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -47,6 +48,72 @@ type Inner = FullChainApi<FullClient, Block>;
 /// The last runtime code read from the state, identified by the hash of its storage value.
 type CodeCache = Option<(Vec<u8>, Arc<Vec<u8>>)>;
 
+/// How many extrinsics each of the two sets of [`Passed`] holds: the default limit of the
+/// pool's ready set.
+const PASSED_CAPACITY: usize = 8_192;
+
+/// An extrinsic and the hash of the runtime code that pre-checked it.
+type PassedKey = (Hash, Hash);
+
+/// The extrinsics that passed the pre-check lately.
+///
+/// They are recorded in `current` until it's full: it then becomes `previous`, whose content
+/// is forgotten. So an extrinsic is remembered for at least `capacity` other ones after its
+/// last pass, and the two sets, allocated once, never hold more than `2 * capacity` entries.
+struct Passed {
+    current: HashSet<PassedKey>,
+    previous: HashSet<PassedKey>,
+    capacity: usize,
+}
+
+impl Passed {
+    fn new(capacity: usize) -> Self {
+        Self {
+            current: HashSet::with_capacity(capacity),
+            previous: HashSet::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn contains(&self, key: &PassedKey) -> bool {
+        self.current.contains(key) || self.previous.contains(key)
+    }
+
+    fn insert(&mut self, key: PassedKey) {
+        if self.current.contains(&key) {
+            return;
+        }
+        if self.current.len() >= self.capacity {
+            core::mem::swap(&mut self.current, &mut self.previous);
+            // Keeps the allocation.
+            self.current.clear();
+        }
+        let _ = self.current.insert(key);
+    }
+
+    fn remove(&mut self, key: &PassedKey) {
+        let _ = self.current.remove(key);
+        let _ = self.previous.remove(key);
+    }
+
+    /// Record the pre-check `outcome` of `key` and tell if `key` is known to have passed.
+    fn record(&mut self, key: PassedKey, outcome: &Outcome) -> bool {
+        match outcome {
+            // A proof that fails quickly passes as well: see `rejection`.
+            Outcome::Valid | Outcome::Invalid(_) => {
+                self.insert(key);
+                true
+            }
+            Outcome::Trapped(_) | Outcome::Timeout | Outcome::Crashed => {
+                self.remove(&key);
+                false
+            }
+            // The pre-check didn't run: nothing new is known.
+            Outcome::Unavailable(_) | Outcome::Busy => self.contains(&key),
+        }
+    }
+}
+
 /// Wraps [`FullChainApi`]: after the stock validation succeeds, run the verification work
 /// contained in the extrinsic in a sandbox and reject the extrinsic if it takes too long.
 pub struct PrecheckChainApi {
@@ -54,6 +121,7 @@ pub struct PrecheckChainApi {
     client: Arc<FullClient>,
     precheck: Precheck,
     code: Mutex<CodeCache>,
+    passed: Mutex<Passed>,
 }
 
 impl PrecheckChainApi {
@@ -64,6 +132,7 @@ impl PrecheckChainApi {
             client,
             precheck,
             code: Mutex::new(None),
+            passed: Mutex::new(Passed::new(PASSED_CAPACITY)),
         }
     }
 
@@ -84,14 +153,12 @@ impl PrecheckChainApi {
     }
 
     /// Pre-check `uxt`, if it contains any verification work, and combine the outcome with the
-    /// stock `validity`. `path` names the caller, for the statistics; `maintained` tells if `uxt`
-    /// is already in the pool.
+    /// stock `validity`. `path` names the caller, for the statistics.
     async fn precheck(
         &self,
         at: Hash,
         source: TransactionSource,
         path: &str,
-        maintained: bool,
         validity: TransactionValidity,
         uxt: &Extrinsic,
     ) -> TransactionValidity {
@@ -110,16 +177,23 @@ impl PrecheckChainApi {
         };
         let prepared = start.elapsed();
         let jobs = job.inputs.len();
+        let hash = self.inner.hash_and_length(uxt).0;
+        // `Self::runtime_code` gets the code hash from a `Hash`, so `from_slice` cannot panic.
+        let key = (hash, Hash::from_slice(&job.code_hash));
         let outcome = self.precheck.check(job).await;
         log::debug!(
             target: LOG_TARGET,
-            "precheck-stat kind=tx tx={:?} at={at:?} source={source:?} path={path} jobs={jobs} \
-             prepare_us={} total_us={} outcome={outcome:?}",
-            self.inner.hash_and_length(uxt).0,
+            "precheck-stat kind=tx tx={hash:?} at={at:?} source={source:?} path={path} \
+             jobs={jobs} prepare_us={} total_us={} outcome={outcome:?}",
             prepared.as_micros(),
             start.elapsed().as_micros(),
         );
-        self.apply(validity, uxt, outcome, maintained)
+        let passed = self
+            .passed
+            .lock()
+            .expect("poisoned only on panic; qed")
+            .record(key, &outcome);
+        self.apply(validity, hash, outcome, passed)
     }
 
     /// Build the pre-check job for `uxt` at `at`. `None` if there's nothing to check. Fails if
@@ -190,21 +264,21 @@ impl PrecheckChainApi {
         Ok((code_hash, code, heap_pages))
     }
 
-    /// Combine the stock validity with the pre-check outcome.
+    /// Combine the stock validity with the pre-check outcome of the extrinsic `hash`. `passed`
+    /// tells if the extrinsic is known to have passed the pre-check.
     fn apply(
         &self,
         validity: TransactionValidity,
-        uxt: &Extrinsic,
+        hash: Hash,
         outcome: Outcome,
-        maintained: bool,
+        passed: bool,
     ) -> TransactionValidity {
         if let Outcome::Unavailable(e) = &outcome {
             log::warn!(target: LOG_TARGET, "pre-check unavailable: {e}");
         }
-        let Some(error) = rejection(&outcome, maintained) else {
+        let Some(error) = rejection(&outcome, passed) else {
             return validity;
         };
-        let hash = self.inner.hash_and_length(uxt).0;
         if outcome == Outcome::Busy {
             // Debug only: under a flood there's one per extrinsic.
             log::debug!(target: LOG_TARGET, "dropping extrinsic {hash:?}: pre-check busy");
@@ -215,9 +289,9 @@ impl PrecheckChainApi {
     }
 }
 
-/// The error that rejects an extrinsic after the pre-check `outcome`, if any. `maintained`
-/// tells if the extrinsic is already in the pool.
-fn rejection(outcome: &Outcome, maintained: bool) -> Option<TransactionValidityError> {
+/// The error that rejects an extrinsic after the pre-check `outcome`, if any. `passed` tells if
+/// the extrinsic is known to have passed the pre-check with the same runtime code.
+fn rejection(outcome: &Outcome, passed: bool) -> Option<TransactionValidityError> {
     match outcome {
         // Proofs that fail quickly are admitted: they are included and pay their fee.
         Outcome::Valid | Outcome::Invalid(_) => None,
@@ -227,9 +301,11 @@ fn rejection(outcome: &Outcome, maintained: bool) -> Option<TransactionValidityE
         }
         // Fail open: the pre-check could not run for reasons unrelated to the extrinsic.
         Outcome::Unavailable(_) => None,
-        // Already in the pool: it passed the pre-check when it was submitted, keep it rather
-        // than let a flood evict the honest extrinsics.
-        Outcome::Busy if maintained => None,
+        // It already passed the pre-check: keep it rather than let a flood evict the honest
+        // extrinsics from the pool. Being in the pool is not enough: the pool revalidates also
+        // extrinsics that we have never pre-checked (still waiting for their first pre-check,
+        // submitted before the first view, or coming from a retracted block).
+        Outcome::Busy if passed => None,
         // Fail closed, so a flood can't sneak slow proofs into our blocks, but don't ban: the
         // extrinsic can be submitted again once the flood is over.
         Outcome::Busy => Some(UnknownTransaction::Custom(PRECHECK_BUSY).into()),
@@ -263,13 +339,11 @@ impl ChainApi for PrecheckChainApi {
             .inner
             .validate_transaction(at, source, uxt.clone(), validation_priority)
             .await?;
-        let (path, maintained) = match validation_priority {
-            ValidateTransactionPriority::Submitted => ("submitted", false),
-            ValidateTransactionPriority::Maintained => ("maintained", true),
+        let path = match validation_priority {
+            ValidateTransactionPriority::Submitted => "submitted",
+            ValidateTransactionPriority::Maintained => "maintained",
         };
-        Ok(self
-            .precheck(at, source, path, maintained, validity, &uxt)
-            .await)
+        Ok(self.precheck(at, source, path, validity, &uxt).await)
     }
 
     fn validate_transaction_blocking(
@@ -282,7 +356,7 @@ impl ChainApi for PrecheckChainApi {
             .inner
             .validate_transaction_blocking(at, source, uxt.clone())?;
         Ok(futures::executor::block_on(
-            self.precheck(at, source, "blocking", false, validity, &uxt),
+            self.precheck(at, source, "blocking", validity, &uxt),
         ))
     }
 
@@ -318,6 +392,79 @@ impl ChainApi for PrecheckChainApi {
 mod tests {
     use super::*;
 
+    fn key(tx: u8) -> PassedKey {
+        (Hash::repeat_byte(tx), Hash::repeat_byte(1))
+    }
+
+    #[test]
+    fn remember_the_extrinsics_that_passed() {
+        let mut passed = Passed::new(8);
+        assert!(!passed.record(key(1), &Outcome::Busy));
+        assert!(passed.record(key(1), &Outcome::Valid));
+        assert!(passed.record(key(2), &Outcome::Invalid("wrong proof".into())));
+        for outcome in [Outcome::Busy, Outcome::Unavailable("no worker".into())] {
+            assert!(passed.record(key(1), &outcome));
+            assert!(passed.record(key(2), &outcome));
+            assert!(!passed.record(key(3), &outcome));
+        }
+    }
+
+    #[test]
+    fn not_remember_an_extrinsic_checked_by_another_runtime() {
+        let mut passed = Passed::new(8);
+        assert!(passed.record(key(1), &Outcome::Valid));
+        let other_runtime = (key(1).0, Hash::repeat_byte(2));
+        assert!(!passed.record(other_runtime, &Outcome::Busy));
+    }
+
+    #[test]
+    fn forget_an_extrinsic_that_fails_later() {
+        for failure in [
+            Outcome::Timeout,
+            Outcome::Crashed,
+            Outcome::Trapped("trap".into()),
+        ] {
+            // The second extrinsic moves the first one to the previous set.
+            let mut passed = Passed::new(1);
+            for tx in [1, 2] {
+                assert!(passed.record(key(tx), &Outcome::Valid));
+            }
+            for tx in [1, 2] {
+                assert!(!passed.record(key(tx), &failure));
+                assert!(!passed.record(key(tx), &Outcome::Busy));
+            }
+        }
+    }
+
+    #[test]
+    fn forget_the_extrinsics_that_passed_long_ago() {
+        let mut passed = Passed::new(2);
+        for tx in [1, 2, 3] {
+            assert!(passed.record(key(tx), &Outcome::Valid));
+        }
+        // Remembered for at least `capacity` other extrinsics.
+        assert!(passed.contains(&key(1)));
+        for tx in [4, 5] {
+            assert!(passed.record(key(tx), &Outcome::Valid));
+        }
+        for tx in [1, 2] {
+            assert!(!passed.contains(&key(tx)));
+        }
+        for tx in [3, 4, 5] {
+            assert!(passed.contains(&key(tx)));
+        }
+    }
+
+    #[test]
+    fn remember_longer_the_extrinsics_that_pass_again() {
+        let mut passed = Passed::new(2);
+        for tx in [1, 2, 3, 1, 4] {
+            assert!(passed.record(key(tx), &Outcome::Valid));
+        }
+        assert!(passed.contains(&key(1)));
+        assert!(!passed.contains(&key(2)));
+    }
+
     #[test]
     fn drop_busy_submissions_without_banning_them() {
         assert_eq!(
@@ -339,15 +486,15 @@ mod tests {
     }
 
     #[test]
-    fn keep_busy_extrinsics_already_in_the_pool() {
+    fn keep_busy_extrinsics_that_already_passed() {
         assert_eq!(rejection(&Outcome::Busy, true), None);
     }
 
     #[test]
-    fn ban_slow_proofs_even_when_already_in_the_pool() {
-        for maintained in [false, true] {
+    fn ban_slow_proofs_even_when_they_passed_before() {
+        for passed in [false, true] {
             assert_eq!(
-                rejection(&Outcome::Timeout, maintained),
+                rejection(&Outcome::Timeout, passed),
                 Some(InvalidTransaction::Custom(PRECHECK_TIMEOUT).into())
             );
         }
