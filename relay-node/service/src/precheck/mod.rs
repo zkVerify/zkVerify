@@ -58,7 +58,8 @@ pub struct PrecheckConfig {
     pub workers: usize,
     /// How many extrinsics may wait for a worker: more are rejected as busy.
     pub queue_capacity: usize,
-    /// How long an extrinsic may wait for a worker before it's rejected as busy.
+    /// How long an extrinsic may wait for a worker before it's rejected as busy, not counting
+    /// the time that the worker spent loading a runtime.
     pub max_queue_wait: Duration,
     /// The program to run as worker and its arguments.
     pub worker_command: (PathBuf, Vec<String>),
