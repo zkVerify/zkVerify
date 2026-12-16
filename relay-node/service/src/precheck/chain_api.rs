@@ -36,7 +36,8 @@ use std::{
     time::Instant,
 };
 use verifier_precheck_runtime_api::{
-    VerifierPrecheckApi, PRECHECK_BUSY, PRECHECK_TIMEOUT, PRECHECK_TRAPPED,
+    ExtractError, VerifierPrecheckApi, PRECHECK_BUSY, PRECHECK_TIMEOUT, PRECHECK_TRAPPED,
+    PRECHECK_UNKNOWN_VK,
 };
 
 type Hash = <Block as BlockT>::Hash;
@@ -67,12 +68,17 @@ impl PrecheckChainApi {
     }
 
     /// The pre-check job for `uxt` at `at`, if the stock validation accepted it. `None` if
-    /// there's nothing to check.
-    fn job(&self, at: Hash, validity: &TransactionValidity, uxt: &Extrinsic) -> Option<Job> {
+    /// there's nothing to check. Fails if the work of `uxt` cannot be collected.
+    fn job(
+        &self,
+        at: Hash,
+        validity: &TransactionValidity,
+        uxt: &Extrinsic,
+    ) -> Result<Option<Job>, ExtractError> {
         // Keep it before `prepare`: the stock validation enforces `MAX_EXTRINSIC_DEPTH`, which
         // bounds the nesting walked by `VerifierPrecheckApi::extract`.
         if validity.is_err() {
-            return None;
+            return Ok(None);
         }
         self.prepare(at, uxt)
     }
@@ -90,8 +96,17 @@ impl PrecheckChainApi {
         uxt: &Extrinsic,
     ) -> TransactionValidity {
         let start = Instant::now();
-        let Some(job) = self.job(at, &validity, uxt) else {
-            return validity;
+        let job = match self.job(at, &validity, uxt) {
+            Ok(Some(job)) => job,
+            Ok(None) => return validity,
+            Err(e) => {
+                log::debug!(
+                    target: LOG_TARGET,
+                    "dropping extrinsic {:?}: {e:?}",
+                    self.inner.hash_and_length(uxt).0,
+                );
+                return Err(extract_rejection(&e));
+            }
         };
         let prepared = start.elapsed();
         let jobs = job.inputs.len();
@@ -107,27 +122,29 @@ impl PrecheckChainApi {
         self.apply(validity, uxt, outcome, maintained)
     }
 
-    /// Build the pre-check job for `uxt` at `at`. `None` if there's nothing to check.
-    fn prepare(&self, at: Hash, uxt: &Extrinsic) -> Option<Job> {
+    /// Build the pre-check job for `uxt` at `at`. `None` if there's nothing to check. Fails if
+    /// the work of `uxt` cannot be collected.
+    fn prepare(&self, at: Hash, uxt: &Extrinsic) -> Result<Option<Job>, ExtractError> {
         let api = self.client.runtime_api();
         match api.api_version::<dyn VerifierPrecheckApi<Block>>(at) {
             Ok(Some(v)) if v >= 1 => {}
             // Runtimes before the upgrade.
-            Ok(_) => return None,
+            Ok(_) => return Ok(None),
             Err(e) => {
                 log::warn!(target: LOG_TARGET, "cannot get the runtime api version: {e}");
-                return None;
+                return Ok(None);
             }
         }
         let inputs = match api.extract(at, uxt.clone()) {
-            Ok(inputs) if inputs.is_empty() => return None,
-            Ok(inputs) => inputs,
+            Ok(Ok(inputs)) if inputs.is_empty() => return Ok(None),
+            Ok(Ok(inputs)) => inputs,
+            Ok(Err(e)) => return Err(e),
             Err(e) => {
                 log::warn!(target: LOG_TARGET, "cannot extract the proofs: {e}");
-                return None;
+                return Ok(None);
             }
         };
-        match self.runtime_code(at) {
+        Ok(match self.runtime_code(at) {
             Ok((code_hash, code, heap_pages)) => Some(Job {
                 code_hash,
                 code,
@@ -138,7 +155,7 @@ impl PrecheckChainApi {
                 log::warn!(target: LOG_TARGET, "cannot read the runtime code: {e}");
                 None
             }
-        }
+        })
     }
 
     fn runtime_code(
@@ -219,6 +236,17 @@ fn rejection(outcome: &Outcome, maintained: bool) -> Option<TransactionValidityE
     }
 }
 
+/// The error that rejects an extrinsic whose verification work cannot be collected.
+fn extract_rejection(error: &ExtractError) -> TransactionValidityError {
+    match error {
+        // Fail closed also for the extrinsics already in the pool: the key can be registered
+        // by another extrinsic of the block we author, and the proof would be verified there
+        // without any pre-check. Don't ban: it can be submitted again once the key is
+        // registered.
+        ExtractError::UnknownVk { .. } => UnknownTransaction::Custom(PRECHECK_UNKNOWN_VK).into(),
+    }
+}
+
 #[async_trait::async_trait]
 impl ChainApi for PrecheckChainApi {
     type Block = Block;
@@ -295,6 +323,18 @@ mod tests {
         assert_eq!(
             rejection(&Outcome::Busy, false),
             Some(UnknownTransaction::Custom(PRECHECK_BUSY).into())
+        );
+    }
+
+    #[test]
+    fn drop_proofs_with_an_unknown_vk_without_banning_them() {
+        let error = ExtractError::UnknownVk {
+            verifier: 1,
+            hash: Default::default(),
+        };
+        assert_eq!(
+            extract_rejection(&error),
+            UnknownTransaction::Custom(PRECHECK_UNKNOWN_VK).into()
         );
     }
 

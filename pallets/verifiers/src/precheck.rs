@@ -23,6 +23,7 @@
 use alloc::vec::Vec;
 use codec::{Decode, Encode};
 use scale_info::TypeInfo;
+use sp_core::H256;
 
 /// The verification work to pre-check.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
@@ -52,6 +53,21 @@ pub struct PrecheckInput {
     pub pubs: Vec<u8>,
     /// The raw storage entries read by the verifier, if any.
     pub state: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Why the verification work of an extrinsic cannot be collected.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub enum ExtractError {
+    /// A `submit_proof` references a verification key that is neither registered in the state
+    /// nor registered earlier in the same extrinsic. It could still be registered by another
+    /// extrinsic of the same block, so the proof cannot be pre-checked: the node must not admit
+    /// the extrinsic until the key is registered.
+    UnknownVk {
+        /// The index of the verifier pallet in the runtime.
+        verifier: u8,
+        /// The hash of the missing verification key.
+        hash: H256,
+    },
 }
 
 /// Why a pre-check job failed. Every variant means that the extrinsic would fail at dispatch too.
