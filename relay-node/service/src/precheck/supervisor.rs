@@ -108,6 +108,8 @@ impl Precheck {
 
 fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
     let mut worker: Option<Worker> = None;
+    // When this thread was last done loading a runtime in its worker.
+    let mut loaded_at: Option<Instant> = None;
     loop {
         let next = match rx.lock() {
             Ok(rx) => rx.recv(),
@@ -117,7 +119,11 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
             return;
         };
         let started = Instant::now();
-        let waited = started.saturating_duration_since(queued_at);
+        // A job that waited for the workers to compile a runtime, at start or after a runtime
+        // upgrade, doesn't tell that we are overloaded: count its wait from the end of the load.
+        let waited = started.saturating_duration_since(
+            loaded_at.map_or(queued_at, |loaded_at| loaded_at.max(queued_at)),
+        );
         if waited > config.max_queue_wait || reply.is_canceled() {
             log::debug!(
                 target: LOG_TARGET,
@@ -133,11 +139,11 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
         let load = worker
             .as_ref()
             .map_or(true, |w| w.loaded.as_ref() != Some(&job.code_hash));
-        let mut outcome = run(&config, &mut worker, &job);
+        let mut outcome = run(&config, &mut worker, &job, &mut loaded_at);
         if matches!(outcome, Outcome::Unavailable(_)) && worker.is_none() {
             // The idle worker could have died for reasons unrelated to this job: retry once
             // with a fresh one.
-            outcome = run(&config, &mut worker, &job);
+            outcome = run(&config, &mut worker, &job, &mut loaded_at);
         }
         log::debug!(
             target: LOG_TARGET,
@@ -152,7 +158,14 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
     }
 }
 
-fn run(config: &PrecheckConfig, slot: &mut Option<Worker>, job: &Job) -> Outcome {
+/// Run `job` in the worker in `slot`, spawning it and loading the runtime of the job if needed:
+/// `loaded_at` is then set to the time when the load ended, whatever its result.
+fn run(
+    config: &PrecheckConfig,
+    slot: &mut Option<Worker>,
+    job: &Job,
+    loaded_at: &mut Option<Instant>,
+) -> Outcome {
     let worker = match slot {
         Some(w) => w,
         None => match Worker::spawn(config) {
@@ -172,6 +185,7 @@ fn run(config: &PrecheckConfig, slot: &mut Option<Worker>, job: &Job) -> Outcome
                 .map(|p| p.to_string_lossy().into_owned()),
         };
         let res = worker.request(&load, LOAD_TIMEOUT);
+        *loaded_at = Some(Instant::now());
         match res {
             Ok(Response::Loaded(Ok(()))) => worker.loaded = Some(job.code_hash.clone()),
             Ok(Response::Loaded(Err(e))) => {
@@ -378,6 +392,23 @@ mod tests {
             // Waits for the first job to time out: longer than `max_queue_wait`.
             assert_eq!(check(&precheck), Outcome::Busy);
             assert_eq!(first.join().expect("no panic"), Outcome::Timeout);
+        });
+    }
+
+    #[test]
+    fn not_shed_jobs_that_waited_for_the_runtime_to_load() {
+        // The load takes longer than `max_queue_wait`.
+        let mut config = config(
+            format!("sleep 0.5; printf '{LOADED}{VALID}{VALID}'; sleep 30"),
+            Duration::from_secs(10),
+        );
+        config.max_queue_wait = Duration::from_millis(100);
+        let precheck = Precheck::new(config);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| check(&precheck));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(check(&precheck), Outcome::Valid);
+            assert_eq!(first.join().expect("no panic"), Outcome::Valid);
         });
     }
 
