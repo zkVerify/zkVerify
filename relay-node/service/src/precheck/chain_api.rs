@@ -32,7 +32,7 @@ use sp_runtime::{
     },
 };
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -46,49 +46,58 @@ type Extrinsic = <Block as BlockT>::Extrinsic;
 type Inner = FullChainApi<FullClient, Block>;
 
 /// The last runtime code read from the state, identified by the hash of its storage value.
-type CodeCache = Option<(Vec<u8>, Arc<Vec<u8>>)>;
+type CodeCache = Option<(Hash, Arc<Vec<u8>>)>;
 
-/// How many extrinsics each of the two sets of [`Passed`] holds: the default limit of the
+/// How many extrinsics each of the two maps of [`Passed`] holds: the default limit of the
 /// pool's ready set.
 const PASSED_CAPACITY: usize = 8_192;
 
 /// An extrinsic and the hash of the runtime code that pre-checked it.
 type PassedKey = (Hash, Hash);
 
-/// The extrinsics that passed the pre-check lately.
+/// The extrinsics that passed the pre-check lately, each with a flag telling if its
+/// verification work is stateless, that is if it depends only on the extrinsic and on the
+/// runtime code and not on the state of the chain.
 ///
 /// They are recorded in `current` until it's full: it then becomes `previous`, whose content
 /// is forgotten. So an extrinsic is remembered for at least `capacity` other ones after its
-/// last pass, and the two sets, allocated once, never hold more than `2 * capacity` entries.
+/// last pass, and the two maps, allocated once, never hold more than `2 * capacity` entries.
 struct Passed {
-    current: HashSet<PassedKey>,
-    previous: HashSet<PassedKey>,
+    current: HashMap<PassedKey, bool>,
+    previous: HashMap<PassedKey, bool>,
     capacity: usize,
 }
 
 impl Passed {
     fn new(capacity: usize) -> Self {
         Self {
-            current: HashSet::with_capacity(capacity),
-            previous: HashSet::with_capacity(capacity),
+            current: HashMap::with_capacity(capacity),
+            previous: HashMap::with_capacity(capacity),
             capacity,
         }
     }
 
-    fn contains(&self, key: &PassedKey) -> bool {
-        self.current.contains(key) || self.previous.contains(key)
+    /// The stateless flag of `key`, if it passed.
+    fn get(&self, key: &PassedKey) -> Option<bool> {
+        self.current
+            .get(key)
+            .or_else(|| self.previous.get(key))
+            .copied()
     }
 
-    fn insert(&mut self, key: PassedKey) {
-        if self.current.contains(&key) {
-            return;
-        }
-        if self.current.len() >= self.capacity {
+    /// Tell if `key` doesn't need another pre-check: it passed and its work is stateless, so
+    /// running it again would give the same result.
+    fn settled(&self, key: &PassedKey) -> bool {
+        self.get(key) == Some(true)
+    }
+
+    fn insert(&mut self, key: PassedKey, stateless: bool) {
+        if !self.current.contains_key(&key) && self.current.len() >= self.capacity {
             core::mem::swap(&mut self.current, &mut self.previous);
             // Keeps the allocation.
             self.current.clear();
         }
-        let _ = self.current.insert(key);
+        let _ = self.current.insert(key, stateless);
     }
 
     fn remove(&mut self, key: &PassedKey) {
@@ -96,12 +105,13 @@ impl Passed {
         let _ = self.previous.remove(key);
     }
 
-    /// Record the pre-check `outcome` of `key` and tell if `key` is known to have passed.
-    fn record(&mut self, key: PassedKey, outcome: &Outcome) -> bool {
+    /// Record the pre-check `outcome` of `key`, whose work is `stateless` or not, and tell if
+    /// `key` is known to have passed.
+    fn record(&mut self, key: PassedKey, stateless: bool, outcome: &Outcome) -> bool {
         match outcome {
             // A proof that fails quickly passes as well: see `rejection`.
             Outcome::Valid | Outcome::Invalid(_) => {
-                self.insert(key);
+                self.insert(key, stateless);
                 true
             }
             Outcome::Trapped(_) | Outcome::Timeout | Outcome::Crashed => {
@@ -109,7 +119,7 @@ impl Passed {
                 false
             }
             // The pre-check didn't run: nothing new is known.
-            Outcome::Unavailable(_) | Outcome::Busy => self.contains(&key),
+            Outcome::Unavailable(_) | Outcome::Busy => self.get(&key).is_some(),
         }
     }
 }
@@ -136,22 +146,6 @@ impl PrecheckChainApi {
         }
     }
 
-    /// The pre-check job for `uxt` at `at`, if the stock validation accepted it. `None` if
-    /// there's nothing to check. Fails if the work of `uxt` cannot be collected.
-    fn job(
-        &self,
-        at: Hash,
-        validity: &TransactionValidity,
-        uxt: &Extrinsic,
-    ) -> Result<Option<Job>, ExtractError> {
-        // Keep it before `prepare`: the stock validation enforces `MAX_EXTRINSIC_DEPTH`, which
-        // bounds the nesting walked by `VerifierPrecheckApi::extract`.
-        if validity.is_err() {
-            return Ok(None);
-        }
-        self.prepare(at, uxt)
-    }
-
     /// Pre-check `uxt`, if it contains any verification work, and combine the outcome with the
     /// stock `validity`. `path` names the caller, for the statistics.
     async fn precheck(
@@ -162,24 +156,39 @@ impl PrecheckChainApi {
         validity: TransactionValidity,
         uxt: &Extrinsic,
     ) -> TransactionValidity {
+        // Keep it before `prepare`: the stock validation enforces `MAX_EXTRINSIC_DEPTH`, which
+        // bounds the nesting walked by `VerifierPrecheckApi::extract`.
+        let valid = validity?;
         let start = Instant::now();
-        let job = match self.job(at, &validity, uxt) {
-            Ok(Some(job)) => job,
-            Ok(None) => return validity,
+        let code_hash = match self.code_hash(at) {
+            Ok(code_hash) => code_hash,
             Err(e) => {
-                log::debug!(
-                    target: LOG_TARGET,
-                    "dropping extrinsic {:?}: {e:?}",
-                    self.inner.hash_and_length(uxt).0,
-                );
+                log::warn!(target: LOG_TARGET, "cannot read the runtime code hash: {e}");
+                return Ok(valid);
+            }
+        };
+        let hash = self.inner.hash_and_length(uxt).0;
+        let key = (hash, code_hash);
+        // The pool revalidates its extrinsics in bursts: don't let them fill the queue with
+        // work whose result is already known.
+        if self.passed().settled(&key) {
+            log::debug!(
+                target: LOG_TARGET,
+                "precheck-stat kind=settled tx={hash:?} at={at:?} source={source:?} path={path}",
+            );
+            return Ok(valid);
+        }
+        let job = match self.prepare(at, code_hash, uxt) {
+            Ok(Some(job)) => job,
+            Ok(None) => return Ok(valid),
+            Err(e) => {
+                log::debug!(target: LOG_TARGET, "dropping extrinsic {hash:?}: {e:?}");
                 return Err(extract_rejection(&e));
             }
         };
         let prepared = start.elapsed();
         let jobs = job.inputs.len();
-        let hash = self.inner.hash_and_length(uxt).0;
-        // `Self::runtime_code` gets the code hash from a `Hash`, so `from_slice` cannot panic.
-        let key = (hash, Hash::from_slice(&job.code_hash));
+        let stateless = job.inputs.iter().all(|input| input.state.is_empty());
         let outcome = self.precheck.check(job).await;
         log::debug!(
             target: LOG_TARGET,
@@ -188,17 +197,22 @@ impl PrecheckChainApi {
             prepared.as_micros(),
             start.elapsed().as_micros(),
         );
-        let passed = self
-            .passed
-            .lock()
-            .expect("poisoned only on panic; qed")
-            .record(key, &outcome);
-        self.apply(validity, hash, outcome, passed)
+        let passed = self.passed().record(key, stateless, &outcome);
+        self.apply(Ok(valid), hash, outcome, passed)
     }
 
-    /// Build the pre-check job for `uxt` at `at`. `None` if there's nothing to check. Fails if
-    /// the work of `uxt` cannot be collected.
-    fn prepare(&self, at: Hash, uxt: &Extrinsic) -> Result<Option<Job>, ExtractError> {
+    fn passed(&self) -> std::sync::MutexGuard<'_, Passed> {
+        self.passed.lock().expect("poisoned only on panic; qed")
+    }
+
+    /// Build the pre-check job for `uxt` at `at`, where the runtime code has hash `code_hash`.
+    /// `None` if there's nothing to check. Fails if the work of `uxt` cannot be collected.
+    fn prepare(
+        &self,
+        at: Hash,
+        code_hash: Hash,
+        uxt: &Extrinsic,
+    ) -> Result<Option<Job>, ExtractError> {
         let api = self.client.runtime_api();
         match api.api_version::<dyn VerifierPrecheckApi<Block>>(at) {
             Ok(Some(v)) if v >= 1 => {}
@@ -218,9 +232,9 @@ impl PrecheckChainApi {
                 return Ok(None);
             }
         };
-        Ok(match self.runtime_code(at) {
-            Ok((code_hash, code, heap_pages)) => Some(Job {
-                code_hash,
+        Ok(match self.runtime_code(at, code_hash) {
+            Ok((code, heap_pages)) => Some(Job {
+                code_hash: code_hash.as_ref().to_vec(),
                 code,
                 heap_pages,
                 inputs: Arc::new(inputs),
@@ -232,17 +246,19 @@ impl PrecheckChainApi {
         })
     }
 
+    /// The hash of the runtime code at `at`.
+    fn code_hash(&self, at: Hash) -> Result<Hash, sp_blockchain::Error> {
+        self.client
+            .storage_hash(at, &StorageKey(well_known_keys::CODE.to_vec()))?
+            .ok_or_else(|| sp_blockchain::Error::Backend("no runtime code".into()))
+    }
+
+    /// The runtime code at `at`, whose hash is `code_hash`, and its heap pages.
     fn runtime_code(
         &self,
         at: Hash,
-    ) -> Result<(Vec<u8>, Arc<Vec<u8>>, Option<u64>), sp_blockchain::Error> {
-        let code_key = StorageKey(well_known_keys::CODE.to_vec());
-        let code_hash = self
-            .client
-            .storage_hash(at, &code_key)?
-            .ok_or_else(|| sp_blockchain::Error::Backend("no runtime code".into()))?
-            .as_ref()
-            .to_vec();
+        code_hash: Hash,
+    ) -> Result<(Arc<Vec<u8>>, Option<u64>), sp_blockchain::Error> {
         let heap_pages = self
             .client
             .storage(at, &StorageKey(well_known_keys::HEAP_PAGES.to_vec()))?
@@ -253,15 +269,15 @@ impl PrecheckChainApi {
             _ => {
                 let code = Arc::new(
                     self.client
-                        .storage(at, &code_key)?
+                        .storage(at, &StorageKey(well_known_keys::CODE.to_vec()))?
                         .ok_or_else(|| sp_blockchain::Error::Backend("no runtime code".into()))?
                         .0,
                 );
-                *cache = Some((code_hash.clone(), code.clone()));
+                *cache = Some((code_hash, code.clone()));
                 code
             }
         };
-        Ok((code_hash, code, heap_pages))
+        Ok((code, heap_pages))
     }
 
     /// Combine the stock validity with the pre-check outcome of the extrinsic `hash`. `passed`
@@ -399,22 +415,37 @@ mod tests {
     #[test]
     fn remember_the_extrinsics_that_passed() {
         let mut passed = Passed::new(8);
-        assert!(!passed.record(key(1), &Outcome::Busy));
-        assert!(passed.record(key(1), &Outcome::Valid));
-        assert!(passed.record(key(2), &Outcome::Invalid("wrong proof".into())));
+        assert!(!passed.record(key(1), true, &Outcome::Busy));
+        assert!(passed.record(key(1), true, &Outcome::Valid));
+        assert!(passed.record(key(2), true, &Outcome::Invalid("wrong proof".into())));
         for outcome in [Outcome::Busy, Outcome::Unavailable("no worker".into())] {
-            assert!(passed.record(key(1), &outcome));
-            assert!(passed.record(key(2), &outcome));
-            assert!(!passed.record(key(3), &outcome));
+            assert!(passed.record(key(1), true, &outcome));
+            assert!(passed.record(key(2), true, &outcome));
+            assert!(!passed.record(key(3), true, &outcome));
         }
+    }
+
+    #[test]
+    fn settle_only_the_stateless_extrinsics_that_passed() {
+        let mut passed = Passed::new(8);
+        assert!(!passed.settled(&key(1)));
+        assert!(passed.record(key(1), true, &Outcome::Valid));
+        assert!(passed.record(key(2), false, &Outcome::Valid));
+        assert!(passed.settled(&key(1)));
+        // Remembered, but to be checked again.
+        assert!(!passed.settled(&key(2)));
+        assert!(passed.record(key(2), false, &Outcome::Busy));
+
+        assert!(!passed.record(key(1), true, &Outcome::Timeout));
+        assert!(!passed.settled(&key(1)));
     }
 
     #[test]
     fn not_remember_an_extrinsic_checked_by_another_runtime() {
         let mut passed = Passed::new(8);
-        assert!(passed.record(key(1), &Outcome::Valid));
+        assert!(passed.record(key(1), true, &Outcome::Valid));
         let other_runtime = (key(1).0, Hash::repeat_byte(2));
-        assert!(!passed.record(other_runtime, &Outcome::Busy));
+        assert!(!passed.record(other_runtime, true, &Outcome::Busy));
     }
 
     #[test]
@@ -427,11 +458,11 @@ mod tests {
             // The second extrinsic moves the first one to the previous set.
             let mut passed = Passed::new(1);
             for tx in [1, 2] {
-                assert!(passed.record(key(tx), &Outcome::Valid));
+                assert!(passed.record(key(tx), true, &Outcome::Valid));
             }
             for tx in [1, 2] {
-                assert!(!passed.record(key(tx), &failure));
-                assert!(!passed.record(key(tx), &Outcome::Busy));
+                assert!(!passed.record(key(tx), true, &failure));
+                assert!(!passed.record(key(tx), true, &Outcome::Busy));
             }
         }
     }
@@ -440,18 +471,18 @@ mod tests {
     fn forget_the_extrinsics_that_passed_long_ago() {
         let mut passed = Passed::new(2);
         for tx in [1, 2, 3] {
-            assert!(passed.record(key(tx), &Outcome::Valid));
+            assert!(passed.record(key(tx), true, &Outcome::Valid));
         }
         // Remembered for at least `capacity` other extrinsics.
-        assert!(passed.contains(&key(1)));
+        assert!(passed.get(&key(1)).is_some());
         for tx in [4, 5] {
-            assert!(passed.record(key(tx), &Outcome::Valid));
+            assert!(passed.record(key(tx), true, &Outcome::Valid));
         }
         for tx in [1, 2] {
-            assert!(!passed.contains(&key(tx)));
+            assert!(passed.get(&key(tx)).is_none());
         }
         for tx in [3, 4, 5] {
-            assert!(passed.contains(&key(tx)));
+            assert!(passed.get(&key(tx)).is_some());
         }
     }
 
@@ -459,10 +490,10 @@ mod tests {
     fn remember_longer_the_extrinsics_that_pass_again() {
         let mut passed = Passed::new(2);
         for tx in [1, 2, 3, 1, 4] {
-            assert!(passed.record(key(tx), &Outcome::Valid));
+            assert!(passed.record(key(tx), true, &Outcome::Valid));
         }
-        assert!(passed.contains(&key(1)));
-        assert!(!passed.contains(&key(2)));
+        assert!(passed.get(&key(1)).is_some());
+        assert!(passed.get(&key(2)).is_none());
     }
 
     #[test]
