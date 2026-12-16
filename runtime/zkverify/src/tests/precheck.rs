@@ -14,13 +14,49 @@
 // limitations under the License.
 
 use super::*;
-use crate::precheck::{extract, index, verifier_names, verify};
+use crate::precheck::{index, verifier_names, verify};
 use codec::Encode;
 use frame_support::{traits::GetCallMetadata, BoundedVec};
 use pallet_verifiers::VkOrHash;
 use sp_core::H256;
 use sp_runtime::{AccountId32, MultiAddress};
-use verifier_precheck_runtime_api::{PrecheckError, PrecheckInput, PrecheckOp};
+use verifier_precheck_runtime_api::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
+
+/// The work of a call whose keys are all known.
+fn extract(call: &RuntimeCall) -> Vec<PrecheckInput> {
+    try_extract(call).expect("known vk")
+}
+
+fn try_extract(call: &RuntimeCall) -> Result<Vec<PrecheckInput>, ExtractError> {
+    crate::precheck::extract(call)
+}
+
+const SP1_VK: H256 = H256::repeat_byte(2);
+
+fn sp1_vk_hash() -> H256 {
+    use pallet_verifiers::traits::Verifier;
+    pallet_sp1_verifier::Sp1::<Runtime>::vk_hash(&SP1_VK)
+}
+
+fn sp1_submit_by_hash(hash: H256) -> RuntimeCall {
+    RuntimeCall::SettlementSp1Pallet(pallet_verifiers::Call::submit_proof {
+        vk_or_hash: VkOrHash::from_hash(hash),
+        proof: Box::default(),
+        pubs: Box::default(),
+        domain_id: None,
+    })
+}
+
+fn risc0_register(vk: H256) -> RuntimeCall {
+    RuntimeCall::SettlementRisc0Pallet(pallet_verifiers::Call::register_vk { vk: Box::new(vk) })
+}
+
+fn unknown_sp1_vk() -> Result<Vec<PrecheckInput>, ExtractError> {
+    Err(ExtractError::UnknownVk {
+        verifier: index::<SettlementSp1Pallet>(),
+        hash: sp1_vk_hash(),
+    })
+}
 
 fn risc0_submit() -> RuntimeCall {
     RuntimeCall::SettlementRisc0Pallet(pallet_verifiers::Call::submit_proof {
@@ -33,7 +69,7 @@ fn risc0_submit() -> RuntimeCall {
 
 fn sp1_register() -> RuntimeCall {
     RuntimeCall::SettlementSp1Pallet(pallet_verifiers::Call::register_vk {
-        vk: Box::new(H256::repeat_byte(2)),
+        vk: Box::new(SP1_VK),
     })
 }
 
@@ -107,6 +143,56 @@ fn extract_nested_calls() {
                 index::<SettlementRisc0Pallet>()
             ]
         );
+    });
+}
+
+#[test]
+fn fail_on_a_vk_hash_that_is_not_registered() {
+    test().execute_with(|| {
+        let submit = sp1_submit_by_hash(sp1_vk_hash());
+        assert_eq!(try_extract(&submit), unknown_sp1_vk());
+        assert_eq!(
+            try_extract(&batch(vec![risc0_submit(), submit.clone()])),
+            unknown_sp1_vk()
+        );
+        // The registration must come first.
+        assert_eq!(
+            try_extract(&batch(vec![submit, sp1_register()])),
+            unknown_sp1_vk()
+        );
+    });
+}
+
+#[test]
+fn resolve_a_vk_hash_registered_earlier_in_the_extrinsic() {
+    test().execute_with(|| {
+        let sudo = RuntimeCall::Sudo(pallet_sudo::Call::sudo {
+            call: Box::new(batch(vec![sp1_register()])),
+        });
+        let call = batch(vec![
+            risc0_submit(),
+            sudo,
+            batch(vec![sp1_submit_by_hash(sp1_vk_hash())]),
+        ]);
+
+        let inputs = extract(&call);
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[1].op, PrecheckOp::RegisterVk);
+        assert_eq!(inputs[2].verifier, index::<SettlementSp1Pallet>());
+        assert_eq!(inputs[2].op, PrecheckOp::SubmitProof { validate_vk: true });
+        assert_eq!(inputs[2].vk, SP1_VK.encode());
+    });
+}
+
+#[test]
+fn not_resolve_a_vk_hash_registered_in_another_verifier() {
+    test().execute_with(|| {
+        // Same key and same encoding, but another pallet.
+        let call = batch(vec![
+            risc0_register(SP1_VK),
+            sp1_submit_by_hash(sp1_vk_hash()),
+        ]);
+        assert_eq!(try_extract(&call), unknown_sp1_vk());
     });
 }
 

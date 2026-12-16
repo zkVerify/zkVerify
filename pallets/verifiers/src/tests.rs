@@ -826,7 +826,7 @@ fn verifier_can_define_its_own_storage_version(mut test_ext: sp_io::TestExternal
 
 mod precheck_should {
     use super::*;
-    use crate::precheck::{PrecheckError, PrecheckInput, PrecheckOp};
+    use crate::precheck::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
     use registered_vk::*;
 
     type Call = super::Call<Test, FakeVerifier>;
@@ -842,7 +842,7 @@ mod precheck_should {
     }
 
     fn extract(call: &Call) -> Option<PrecheckInput> {
-        FakeVerifierPallet::precheck_extract(VERIFIER, call)
+        FakeVerifierPallet::precheck_extract(VERIFIER, call, |_| None).expect("known vk")
     }
 
     #[rstest]
@@ -873,13 +873,45 @@ mod precheck_should {
     }
 
     #[rstest]
-    fn not_extract_unknown_vk_hash(mut test_ext: sp_io::TestExternalities) {
+    fn fail_to_extract_unknown_vk_hash(mut test_ext: sp_io::TestExternalities) {
         test_ext.execute_with(|| {
             assert_eq!(
-                extract(&submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 3)),
-                None
+                FakeVerifierPallet::precheck_extract(
+                    VERIFIER,
+                    &submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 3),
+                    |_| None
+                ),
+                Err(ExtractError::UnknownVk {
+                    verifier: VERIFIER,
+                    hash: REGISTERED_VK_HASH
+                })
             );
         });
+    }
+
+    #[rstest]
+    fn extract_submit_proof_with_pending_vk(mut test_ext: sp_io::TestExternalities) {
+        test_ext.execute_with(|| {
+            let input = FakeVerifierPallet::precheck_extract(
+                VERIFIER,
+                &submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 3),
+                |h| (*h == REGISTERED_VK_HASH).then(|| REGISTERED_VK.encode()),
+            )
+            .expect("pending vk")
+            .expect("submit_proof");
+            // Not validated yet: the registration is in the same extrinsic.
+            assert_eq!(input.op, PrecheckOp::SubmitProof { validate_vk: true });
+            assert_eq!(input.vk, REGISTERED_VK.encode());
+        });
+    }
+
+    #[test]
+    fn hash_the_vk_like_the_registration() {
+        assert_eq!(
+            FakeVerifierPallet::precheck_vk_hash(&REGISTERED_VK.encode()),
+            Some(REGISTERED_VK_HASH)
+        );
+        assert_eq!(FakeVerifierPallet::precheck_vk_hash(&[1, 2, 3]), None);
     }
 
     #[rstest]

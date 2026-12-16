@@ -92,6 +92,7 @@ pub mod pallet {
 
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use codec::{DecodeWithMemTracking, Encode};
     use core::default::Default;
     use core::fmt::Debug;
@@ -503,18 +504,25 @@ pub mod pallet {
         /// Extract the verification work contained in `call`, if any, for the node-side
         /// sandboxed pre-check. `verifier` is the index of this pallet in the runtime.
         ///
-        /// Returns `None` when there is nothing to verify or when the call would fail at
-        /// dispatch before any verification (disabled verifier, unknown vk hash).
+        /// `pending_vk` gives the SCALE encoded verification key with the given hash if an
+        /// earlier call of the same extrinsic registers it: it's used for the hashes that are
+        /// not in the state.
+        ///
+        /// Returns `Ok(None)` when there is nothing to verify or when the verifier is disabled,
+        /// so the call fails at dispatch before any verification. Fails when the call
+        /// references a vk hash that is unknown: another extrinsic of the same block could
+        /// register it, so the lack of the key doesn't mean that there's no work to do.
         pub fn precheck_extract(
             verifier: u8,
             call: &Call<T, I>,
-        ) -> Option<crate::precheck::PrecheckInput> {
-            use crate::precheck::{PrecheckInput, PrecheckOp};
+            pending_vk: impl FnOnce(&H256) -> Option<Vec<u8>>,
+        ) -> Result<Option<crate::precheck::PrecheckInput>, crate::precheck::ExtractError> {
+            use crate::precheck::{ExtractError, PrecheckInput, PrecheckOp};
 
             if Self::disabled().unwrap_or_default() {
-                return None;
+                return Ok(None);
             }
-            match call {
+            Ok(match call {
                 Call::submit_proof {
                     vk_or_hash,
                     proof,
@@ -522,7 +530,16 @@ pub mod pallet {
                     ..
                 } => {
                     let (vk, validate_vk) = match vk_or_hash {
-                        VkOrHash::Hash(h) => (Vks::<T, I>::get(h)?.vk.encode(), false),
+                        VkOrHash::Hash(h) => match Vks::<T, I>::get(h) {
+                            Some(entry) => (entry.vk.encode(), false),
+                            // The registration validates the key before the proof is
+                            // verified: do the same, the key has not been validated yet.
+                            None => (
+                                pending_vk(h)
+                                    .ok_or(ExtractError::UnknownVk { verifier, hash: *h })?,
+                                true,
+                            ),
+                        },
                         VkOrHash::Vk(vk) => (vk.encode(), true),
                     };
                     Some(PrecheckInput {
@@ -543,7 +560,15 @@ pub mod pallet {
                     state: Default::default(),
                 }),
                 _ => None,
-            }
+            })
+        }
+
+        /// The hash that identifies the SCALE encoded verification key `vk` once registered,
+        /// if it can be decoded.
+        pub fn precheck_vk_hash(mut vk: &[u8]) -> Option<H256> {
+            use codec::DecodeAll;
+
+            I::Vk::decode_all(&mut vk).ok().map(|vk| I::vk_hash(&vk))
         }
 
         /// Run a pre-check job extracted by [`Self::precheck_extract`]: the same verifier calls

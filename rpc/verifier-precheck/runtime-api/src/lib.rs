@@ -27,7 +27,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-pub use pallet_verifiers::precheck::{PrecheckError, PrecheckInput, PrecheckOp};
+pub use pallet_verifiers::precheck::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
 
 /// The name of the runtime function that implements [`VerifierPrecheckApi::verify`].
 pub const VERIFY_METHOD: &str = "VerifierPrecheckApi_verify";
@@ -39,6 +39,10 @@ pub const PRECHECK_TRAPPED: u8 = 201;
 /// `UnknownTransaction::Custom` code used when the pre-check is overloaded: the extrinsic is
 /// dropped without being banned, so it can be submitted again later.
 pub const PRECHECK_BUSY: u8 = 202;
+/// `UnknownTransaction::Custom` code used when a proof references a verification key that is
+/// not registered yet: the extrinsic is dropped without being banned, so it can be submitted
+/// again once the key is registered.
+pub const PRECHECK_UNKNOWN_VK: u8 = 203;
 
 sp_api::decl_runtime_apis! {
     #[api_version(1)]
@@ -46,10 +50,15 @@ sp_api::decl_runtime_apis! {
         /// Collect the verification work contained in the extrinsic, also when nested in
         /// batch, proxy, multisig or sudo calls. Empty if there is nothing to verify.
         ///
+        /// Fails if a proof references a verification key that is neither registered in the
+        /// state nor registered earlier in the same extrinsic: the extrinsic must not be
+        /// admitted, because the key can be registered later and the proof would then be
+        /// verified without having been pre-checked.
+        ///
         /// Call it only on an extrinsic that passed `TaggedTransactionQueue::validate_transaction`:
         /// the runtime API arguments are decoded without a depth limit, and the walk into the
         /// nested calls relies on `frame_support::MAX_EXTRINSIC_DEPTH` being already enforced.
-        fn extract(xt: Block::Extrinsic) -> Vec<PrecheckInput>;
+        fn extract(xt: Block::Extrinsic) -> Result<Vec<PrecheckInput>, ExtractError>;
 
         /// Run a job returned by `extract`. It must not depend on any state but `input.state`.
         fn verify(input: PrecheckInput) -> Result<(), PrecheckError>;
