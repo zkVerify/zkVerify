@@ -21,7 +21,7 @@
 //! pool. Nothing here is used during block execution.
 
 use alloc::vec::Vec;
-use codec::{Decode, Encode};
+use codec::{Decode, DecodeAll, Encode};
 use scale_info::TypeInfo;
 use sp_core::H256;
 
@@ -79,4 +79,9 @@ pub enum PrecheckError {
     Decode,
     /// The verifier rejected the job.
     Rejected,
+}
+
+/// Decode a SCALE encoded part of a job.
+pub(crate) fn decode<D: DecodeAll>(mut bytes: &[u8]) -> Result<D, PrecheckError> {
+    D::decode_all(&mut bytes).map_err(|_| PrecheckError::Decode)
 }

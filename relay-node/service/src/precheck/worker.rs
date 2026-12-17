@@ -18,9 +18,9 @@
 //! it takes too long.
 
 use super::protocol::{read_frame, write_frame, Request, Response, Verdict};
-use crate::FullWasmExecutor;
+use crate::{heap_alloc_strategy, FullWasmExecutor};
 use codec::{Decode, Encode};
-use sc_executor::{HeapAllocStrategy, RuntimeVersionOf, DEFAULT_HEAP_ALLOC_STRATEGY};
+use sc_executor::RuntimeVersionOf;
 use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
 use sp_storage::Storage;
@@ -42,10 +42,7 @@ impl Loaded {
         default_heap_pages: Option<u64>,
         cache_path: Option<String>,
     ) -> Result<Self, String> {
-        let strategy =
-            default_heap_pages.map_or(DEFAULT_HEAP_ALLOC_STRATEGY, |h| HeapAllocStrategy::Static {
-                extra_pages: h.try_into().unwrap_or(u32::MAX),
-            });
+        let strategy = heap_alloc_strategy(default_heap_pages);
         let mut builder = FullWasmExecutor::builder()
             .with_onchain_heap_alloc_strategy(strategy)
             .with_offchain_heap_alloc_strategy(strategy)

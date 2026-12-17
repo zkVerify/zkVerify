@@ -20,6 +20,7 @@ use super::{
     ImportDeadlineConfig, LOG_TARGET,
 };
 use crate::{Block, FullClient};
+use parking_lot::Mutex;
 use prometheus_endpoint::{register, CounterVec, Opts, PrometheusError, Registry, U64};
 use sc_consensus::{
     import_queue::ImportQueueService, BlockCheckParams, BlockImport, BlockImportParams,
@@ -31,7 +32,7 @@ use sp_consensus::{BlockOrigin, BlockStatus, Error as ConsensusError};
 use sp_core::H256;
 use sp_runtime::traits::Header as HeaderT;
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -72,11 +73,11 @@ pub struct RetryQueue(Arc<Mutex<Option<Box<dyn ImportQueueService<Block>>>>>);
 impl RetryQueue {
     /// Set the import queue.
     pub fn set(&self, queue: Box<dyn ImportQueueService<Block>>) {
-        *self.0.lock().expect("poisoned only on panic; qed") = Some(queue);
+        *self.0.lock() = Some(queue);
     }
 
     fn import(&self, (origin, block): DeferredBlock) {
-        match self.0.lock().expect("poisoned only on panic; qed").as_mut() {
+        match self.0.lock().as_mut() {
             Some(queue) => queue.import_blocks(origin, vec![block]),
             None => log::error!(target: LOG_TARGET, "no import queue to retry a block"),
         }
@@ -127,10 +128,6 @@ impl<I, C: Chain> DeadlineBlockImport<I, C> {
         }
     }
 
-    fn ledger<R>(&self, f: impl FnOnce(&mut Ledger<H256, DeferredBlock>) -> R) -> R {
-        f(&mut self.ledger.lock().expect("poisoned only on panic; qed"))
-    }
-
     /// The client is going to execute the block.
     fn is_executed(&self, block: &BlockImportParams<Block>) -> bool {
         matches!(
@@ -167,15 +164,16 @@ where
         block: BlockCheckParams<Block>,
     ) -> Result<ImportResult, Self::Error> {
         // The usual case: don't query the client for nothing.
-        if self.ledger(|l| l.is_empty()) {
+        if self.ledger.lock().is_empty() {
             return self.inner.check_block(block).await;
         }
         let (best, finalized) = self.chain.best_and_finalized();
         let parent_known = self.chain.has_header(block.parent_hash);
-        let check = self.ledger(|l| {
-            l.prune(finalized);
-            l.check(block.hash, block.number, parent_known, best)
-        });
+        let check = {
+            let mut ledger = self.ledger.lock();
+            ledger.prune(finalized);
+            ledger.check(block.hash, block.number, parent_known, best)
+        };
         match check {
             Check::Proceed => self.inner.check_block(block).await,
             Check::Hold(retries) => {
@@ -205,7 +203,7 @@ where
         }
         let hash = block.post_hash();
         let number = *block.header.number();
-        let retry = self.ledger(|l| l.is_retry(&hash));
+        let retry = self.ledger.lock().is_retry(&hash);
         // The initial sync imports blocks that the network already built on.
         let patient = retry
             || matches!(
@@ -240,12 +238,12 @@ where
                      {e}",
                     if retry { " again" } else { "" },
                 );
-                self.ledger(|l| l.defer(hash, number, deferred));
+                self.ledger.lock().defer(hash, number, deferred);
                 // The client didn't import it, and BABE restored its epochs.
                 ("expired", Ok(ImportResult::MissingState))
             }
             Err(e) => {
-                self.ledger(|l| l.executed(&hash));
+                self.ledger.lock().executed(&hash);
                 ("failed", Err(e))
             }
             Ok(imported) => {
@@ -255,7 +253,7 @@ where
                         "The deferred block #{number} ({hash:?}) is executed: importing it"
                     );
                 }
-                self.ledger(|l| l.executed(&hash));
+                self.ledger.lock().executed(&hash);
                 ("imported", Ok(imported))
             }
         };
@@ -360,7 +358,7 @@ mod tests {
         }
 
         fn has_header(&self, hash: H256) -> bool {
-            !self.unknown.lock().unwrap().contains(&hash)
+            !self.unknown.lock().contains(&hash)
         }
     }
 
@@ -387,6 +385,13 @@ mod tests {
                 imported: Default::default(),
             }
         }
+
+        /// Call into the runtime.
+        fn run(&self) -> Result<Vec<u8>, sc_executor_common::error::Error> {
+            self.runtime
+                .new_instance()
+                .and_then(|mut instance| instance.call("run", &[]))
+        }
     }
 
     #[async_trait::async_trait]
@@ -406,17 +411,15 @@ mod tests {
             block: BlockImportParams<Block>,
         ) -> Result<ImportResult, Self::Error> {
             let hash = block.post_hash();
-            if self.slow.lock().unwrap().contains(&hash) {
+            if self.slow.lock().contains(&hash) {
                 // Not interrupted: the deadline expires meanwhile.
                 std::thread::sleep(SLOW);
             }
-            if self.invalid.lock().unwrap().contains(&hash) {
+            if self.invalid.lock().contains(&hash) {
                 return Err(ConsensusError::ClientImport("invalid".into()));
             }
             let _ = self
-                .runtime
-                .new_instance()
-                .and_then(|mut instance| instance.call("run", &[]))
+                .run()
                 .map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
             let _ = self.imported.fetch_add(1, Ordering::Relaxed);
             Ok(ImportResult::imported(true))
@@ -429,7 +432,7 @@ mod tests {
 
     impl ImportQueueService<Block> for Queue {
         fn import_blocks(&mut self, origin: BlockOrigin, blocks: Vec<IncomingBlock<Block>>) {
-            let mut queue = self.0.lock().unwrap();
+            let mut queue = self.0.lock();
             queue.extend(blocks.into_iter().map(|b| (origin, b)));
         }
 
@@ -518,7 +521,7 @@ mod tests {
         }
 
         fn slow(&self, header: &Header) {
-            let _ = self.inner.slow.lock().unwrap().insert(header.hash());
+            let _ = self.inner.slow.lock().insert(header.hash());
         }
     }
 
@@ -564,7 +567,7 @@ mod tests {
     fn keep_the_error_of_an_invalid_block() {
         let t = test(TestChain::default());
         let block = header(1, H256::zero());
-        let _ = t.inner.invalid.lock().unwrap().insert(block.hash());
+        let _ = t.inner.invalid.lock().insert(block.hash());
         assert!(t.import(&block, BlockOrigin::NetworkBroadcast).is_err());
         // Not deferred.
         assert!(matches!(t.check(&block), ImportResult::Imported(_)));
@@ -579,7 +582,7 @@ mod tests {
         let sealed = slow.hash();
         // The verification moves the seal out of the header.
         let _ = slow.digest_mut().pop();
-        let _ = t.inner.slow.lock().unwrap().insert(sealed);
+        let _ = t.inner.slow.lock().insert(sealed);
         let import_slow = |t: &Test| {
             let mut params = params(&slow, BlockOrigin::NetworkBroadcast);
             params.post_digests.push(seal.clone());
@@ -594,7 +597,7 @@ mod tests {
         let child = header(12, sealed);
         let grandchild = header(13, child.hash());
         t.chain.best.store(11, Ordering::Relaxed);
-        *t.chain.unknown.lock().unwrap() = vec![sealed, child.hash()];
+        *t.chain.unknown.lock() = vec![sealed, child.hash()];
 
         assert_eq!(import_slow(&t), ImportResult::MissingState);
         assert_eq!(t.imported(), 0);
@@ -602,11 +605,11 @@ mod tests {
         assert_eq!(check_slow(&t), ImportResult::MissingState);
         assert_eq!(t.check(&child), ImportResult::MissingState);
         assert_eq!(t.inner.checked.load(Ordering::Relaxed), 0);
-        assert!(t.queue.0.lock().unwrap().is_empty());
+        assert!(t.queue.0.lock().is_empty());
         // The fork is two blocks ahead of our best block, which is on another fork: the
         // deferred block is queued again, as it came.
         assert_eq!(t.check(&grandchild), ImportResult::MissingState);
-        let (origin, queued) = t.queue.0.lock().unwrap().pop().unwrap();
+        let (origin, queued) = t.queue.0.lock().pop().unwrap();
         assert_eq!(origin, BlockOrigin::NetworkBroadcast);
         assert_eq!(queued.hash, sealed);
         assert_eq!(queued.header.as_ref().unwrap().hash(), sealed);
@@ -616,9 +619,9 @@ mod tests {
         assert!(matches!(check_slow(&t), ImportResult::Imported(_)));
         assert!(matches!(import_slow(&t), ImportResult::Imported(_)));
         assert_eq!(t.imported(), 1);
-        t.chain.unknown.lock().unwrap().clear();
+        t.chain.unknown.lock().clear();
         assert!(matches!(t.check(&child), ImportResult::Imported(_)));
-        assert!(t.queue.0.lock().unwrap().is_empty());
+        assert!(t.queue.0.lock().is_empty());
     }
 
     #[test]
@@ -643,11 +646,6 @@ mod tests {
         );
         // The same thread, outside the import: no deadline.
         std::thread::sleep(SLOW);
-        assert!(t
-            .inner
-            .runtime
-            .new_instance()
-            .and_then(|mut instance| instance.call("run", &[]))
-            .is_ok());
+        assert!(t.inner.run().is_ok());
     }
 }

@@ -21,7 +21,7 @@ use crate::{
     GRANDPA_JUSTIFICATION_PERIOD,
 };
 use sc_consensus_grandpa::{self, FinalityProofProvider as GrandpaFinalityProofProvider};
-use sc_executor::{HeapAllocStrategy, WasmExecutor, DEFAULT_HEAP_ALLOC_STRATEGY};
+use sc_executor::WasmExecutor;
 use sc_service::{Configuration, KeystoreContainer, TaskManager};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use sp_consensus::SelectChain;
@@ -69,12 +69,7 @@ pub(crate) fn new_partial_basics(
         })
         .transpose()?;
 
-    let heap_pages = config
-        .executor
-        .default_heap_pages
-        .map_or(DEFAULT_HEAP_ALLOC_STRATEGY, |h| HeapAllocStrategy::Static {
-            extra_pages: h as _,
-        });
+    let heap_pages = crate::heap_alloc_strategy(config.executor.default_heap_pages);
 
     let executor = WasmExecutor::builder()
         .with_execution_method(config.executor.wasm_method)

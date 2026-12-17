@@ -14,21 +14,17 @@
 // limitations under the License.
 
 use super::*;
-use crate::precheck::{index, verifier_names, verify};
+use crate::precheck::{extract as try_extract, index, verifier_names, verify};
 use codec::Encode;
 use frame_support::{traits::GetCallMetadata, BoundedVec};
 use pallet_verifiers::VkOrHash;
 use sp_core::H256;
-use sp_runtime::{AccountId32, MultiAddress};
+use sp_runtime::{traits::Dispatchable, AccountId32, MultiAddress};
 use verifier_precheck_runtime_api::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
 
 /// The work of a call whose keys are all known.
 fn extract(call: &RuntimeCall) -> Vec<PrecheckInput> {
     try_extract(call).expect("known vk")
-}
-
-fn try_extract(call: &RuntimeCall) -> Result<Vec<PrecheckInput>, ExtractError> {
-    crate::precheck::extract(call)
 }
 
 const SP1_VK: H256 = H256::repeat_byte(2);
@@ -292,14 +288,9 @@ fn verify_agrees_with_dispatch() {
     test().execute_with(|| {
         let input = extract(&risc0_submit()).remove(0);
         assert_eq!(verify(&input), Err(PrecheckError::Rejected));
-        assert!(SettlementRisc0Pallet::submit_proof(
-            RuntimeOrigin::signed(AccountId32::new([0; 32])),
-            VkOrHash::from_vk(H256::repeat_byte(1)),
-            Box::new(pallet_risc0_verifier::Proof::V2_1(vec![])),
-            Box::new(vec![]),
-            None,
-        )
-        .is_err());
+        assert!(risc0_submit()
+            .dispatch(RuntimeOrigin::signed(AccountId32::new([0; 32])))
+            .is_err());
     });
 }
 

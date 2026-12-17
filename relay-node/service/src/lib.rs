@@ -109,6 +109,18 @@ pub type FullWasmExecutor = WasmExecutor<(
     frame_benchmarking::benchmarking::HostFunctions,
 )>;
 
+/// The heap allocation strategy of the executor, given the heap pages configured for the node.
+#[cfg(feature = "full-node")]
+pub(crate) fn heap_alloc_strategy(
+    default_heap_pages: Option<u64>,
+) -> sc_executor::HeapAllocStrategy {
+    use sc_executor::{HeapAllocStrategy, DEFAULT_HEAP_ALLOC_STRATEGY};
+
+    default_heap_pages.map_or(DEFAULT_HEAP_ALLOC_STRATEGY, |h| HeapAllocStrategy::Static {
+        extra_pages: h.try_into().unwrap_or(u32::MAX),
+    })
+}
+
 #[cfg(feature = "full-node")]
 pub type FullClient = sc_service::TFullClient<Block, RuntimeApi, FullWasmExecutor>;
 

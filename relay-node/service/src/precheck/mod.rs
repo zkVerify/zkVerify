@@ -159,6 +159,7 @@ pub fn new_transaction_pool(
         FullChainApi::new(client.clone(), prometheus, &spawner),
         client.clone(),
         Precheck::new(params.config),
+        params.pool_options.ready.count,
     ));
     let info = client.usage_info();
     TransactionPoolWrapper(Box::new(ForkAwareTxPool::new_with_background_worker(

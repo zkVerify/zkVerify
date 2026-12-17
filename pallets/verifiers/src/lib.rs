@@ -565,10 +565,9 @@ pub mod pallet {
 
         /// The hash that identifies the SCALE encoded verification key `vk` once registered,
         /// if it can be decoded.
-        pub fn precheck_vk_hash(mut vk: &[u8]) -> Option<H256> {
-            use codec::DecodeAll;
-
-            I::Vk::decode_all(&mut vk).ok().map(|vk| I::vk_hash(&vk))
+        pub fn precheck_vk_hash(vk: &[u8]) -> Option<H256> {
+            let vk = crate::precheck::decode::<I::Vk>(vk).ok()?;
+            Some(I::vk_hash(&vk))
         }
 
         /// Run a pre-check job extracted by [`Self::precheck_extract`]: the same verifier calls
@@ -576,22 +575,20 @@ pub mod pallet {
         pub fn precheck_run(
             input: &crate::precheck::PrecheckInput,
         ) -> Result<(), crate::precheck::PrecheckError> {
-            use crate::precheck::{PrecheckError, PrecheckOp};
-            use codec::DecodeAll;
+            use crate::precheck::{decode, PrecheckError, PrecheckOp};
 
-            let vk =
-                I::Vk::decode_all(&mut input.vk.as_slice()).map_err(|_| PrecheckError::Decode)?;
+            let vk: I::Vk = decode(&input.vk)?;
             match input.op {
                 PrecheckOp::RegisterVk => I::validate_vk(&vk),
                 PrecheckOp::SubmitProof { validate_vk } => {
-                    let proof = I::Proof::decode_all(&mut input.proof.as_slice())
-                        .map_err(|_| PrecheckError::Decode)?;
-                    let pubs = I::Pubs::decode_all(&mut input.pubs.as_slice())
-                        .map_err(|_| PrecheckError::Decode)?;
+                    let proof: I::Proof = decode(&input.proof)?;
+                    let pubs: I::Pubs = decode(&input.pubs)?;
                     if validate_vk {
-                        I::validate_vk(&vk).map_err(|_| PrecheckError::Rejected)?;
+                        I::validate_vk(&vk)
+                    } else {
+                        Ok(())
                     }
-                    I::verify_proof(&vk, &proof, &pubs).map(|_| ())
+                    .and_then(|_| I::verify_proof(&vk, &proof, &pubs).map(|_| ()))
                 }
             }
             .map_err(|_| PrecheckError::Rejected)

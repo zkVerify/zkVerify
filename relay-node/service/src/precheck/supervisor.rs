@@ -107,9 +107,7 @@ impl Precheck {
 }
 
 fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
-    let mut worker: Option<Worker> = None;
-    // When this thread was last done loading a runtime in its worker.
-    let mut loaded_at: Option<Instant> = None;
+    let mut slot = Slot::default();
     loop {
         let next = match rx.lock() {
             Ok(rx) => rx.recv(),
@@ -122,7 +120,8 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
         // A job that waited for the workers to compile a runtime, at start or after a runtime
         // upgrade, doesn't tell that we are overloaded: count its wait from the end of the load.
         let waited = started.saturating_duration_since(
-            loaded_at.map_or(queued_at, |loaded_at| loaded_at.max(queued_at)),
+            slot.loaded_at
+                .map_or(queued_at, |loaded_at| loaded_at.max(queued_at)),
         );
         if waited > config.max_queue_wait || reply.is_canceled() {
             log::debug!(
@@ -135,15 +134,13 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
             let _ = reply.send(Outcome::Busy);
             continue;
         }
-        let spawn = worker.is_none();
-        let load = worker
-            .as_ref()
-            .map_or(true, |w| w.loaded.as_ref() != Some(&job.code_hash));
-        let mut outcome = run(&config, &mut worker, &job, &mut loaded_at);
-        if matches!(outcome, Outcome::Unavailable(_)) && worker.is_none() {
+        let spawn = slot.worker.is_none();
+        let load = slot.needs_load(&job);
+        let mut outcome = slot.run(&config, &job);
+        if matches!(outcome, Outcome::Unavailable(_)) && slot.worker.is_none() {
             // The idle worker could have died for reasons unrelated to this job: retry once
             // with a fresh one.
-            outcome = run(&config, &mut worker, &job, &mut loaded_at);
+            outcome = slot.run(&config, &job);
         }
         log::debug!(
             target: LOG_TARGET,
@@ -158,66 +155,78 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
     }
 }
 
-/// Run `job` in the worker in `slot`, spawning it and loading the runtime of the job if needed:
-/// `loaded_at` is then set to the time when the load ended, whatever its result.
-fn run(
-    config: &PrecheckConfig,
-    slot: &mut Option<Worker>,
-    job: &Job,
-    loaded_at: &mut Option<Instant>,
-) -> Outcome {
-    let worker = match slot {
-        Some(w) => w,
-        None => match Worker::spawn(config) {
-            Ok(w) => slot.insert(w),
-            Err(e) => return Outcome::Unavailable(format!("cannot spawn the worker: {e}")),
-        },
-    };
-    if worker.loaded.as_ref() != Some(&job.code_hash) {
-        let load = Request::Load {
-            code_hash: job.code_hash.clone(),
-            code: job.code.clone(),
-            heap_pages: job.heap_pages,
-            default_heap_pages: config.default_heap_pages,
-            cache_path: config
-                .cache_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-        };
-        let res = worker.request(&load, LOAD_TIMEOUT);
-        *loaded_at = Some(Instant::now());
-        match res {
-            Ok(Response::Loaded(Ok(()))) => worker.loaded = Some(job.code_hash.clone()),
-            Ok(Response::Loaded(Err(e))) => {
-                // The worker dropped its previous runtime before trying this one.
-                worker.loaded = None;
-                return Outcome::Unavailable(format!("cannot load the runtime: {e}"));
-            }
-            res => {
-                log::warn!(target: LOG_TARGET, "worker failed to load the runtime: {res:?}");
-                *slot = None;
-                return Outcome::Unavailable("the worker failed to load the runtime".into());
-            }
-        }
+/// The worker of a dispatcher thread.
+#[derive(Default)]
+struct Slot {
+    worker: Option<Worker>,
+    /// When this thread was last done loading a runtime in its worker, whatever the result.
+    loaded_at: Option<Instant>,
+}
+
+impl Slot {
+    /// Tell if the worker has to load the runtime of `job` before running it.
+    fn needs_load(&self, job: &Job) -> bool {
+        self.worker
+            .as_ref()
+            .map_or(true, |w| w.loaded.as_ref() != Some(&job.code_hash))
     }
-    match worker.request(&Request::Verify(job.inputs.clone()), config.timeout) {
-        Ok(Response::Verified(verdict)) => match verdict {
-            Verdict::Valid => Outcome::Valid,
-            Verdict::Invalid(e) => Outcome::Invalid(e),
-            Verdict::Trapped(e) => Outcome::Trapped(e),
-        },
-        Err(WorkerError::Timeout) => {
-            *slot = None;
-            Outcome::Timeout
+
+    /// Run `job` in the worker, spawning it and loading the runtime of the job if needed.
+    fn run(&mut self, config: &PrecheckConfig, job: &Job) -> Outcome {
+        let load = self.needs_load(job);
+        let worker = match &mut self.worker {
+            Some(w) => w,
+            None => match Worker::spawn(config) {
+                Ok(w) => self.worker.insert(w),
+                Err(e) => return Outcome::Unavailable(format!("cannot spawn the worker: {e}")),
+            },
+        };
+        if load {
+            let load = Request::Load {
+                code_hash: job.code_hash.clone(),
+                code: job.code.clone(),
+                heap_pages: job.heap_pages,
+                default_heap_pages: config.default_heap_pages,
+                cache_path: config
+                    .cache_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            };
+            let res = worker.request(&load, LOAD_TIMEOUT);
+            self.loaded_at = Some(Instant::now());
+            match res {
+                Ok(Response::Loaded(Ok(()))) => worker.loaded = Some(job.code_hash.clone()),
+                Ok(Response::Loaded(Err(e))) => {
+                    // The worker dropped its previous runtime before trying this one.
+                    worker.loaded = None;
+                    return Outcome::Unavailable(format!("cannot load the runtime: {e}"));
+                }
+                res => {
+                    log::warn!(target: LOG_TARGET, "worker failed to load the runtime: {res:?}");
+                    self.worker = None;
+                    return Outcome::Unavailable("the worker failed to load the runtime".into());
+                }
+            }
         }
-        Err(WorkerError::Send) => {
-            // The worker was already gone when we sent the job.
-            *slot = None;
-            Outcome::Unavailable("the worker is gone".into())
-        }
-        Ok(Response::Loaded(_)) | Err(WorkerError::Crashed) => {
-            *slot = None;
-            Outcome::Crashed
+        match worker.request(&Request::Verify(job.inputs.clone()), config.timeout) {
+            Ok(Response::Verified(verdict)) => match verdict {
+                Verdict::Valid => Outcome::Valid,
+                Verdict::Invalid(e) => Outcome::Invalid(e),
+                Verdict::Trapped(e) => Outcome::Trapped(e),
+            },
+            Err(WorkerError::Timeout) => {
+                self.worker = None;
+                Outcome::Timeout
+            }
+            Err(WorkerError::Send) => {
+                // The worker was already gone when we sent the job.
+                self.worker = None;
+                Outcome::Unavailable("the worker is gone".into())
+            }
+            Ok(Response::Loaded(_)) | Err(WorkerError::Crashed) => {
+                self.worker = None;
+                Outcome::Crashed
+            }
         }
     }
 }
