@@ -30,7 +30,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use verifier_precheck_runtime_api::PrecheckInput;
+use verifier_precheck_runtime_api::PrecheckWork;
 
 /// How long a worker may take to start and compile a runtime.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -45,7 +45,7 @@ pub struct Job {
     /// The runtime heap pages.
     pub heap_pages: Option<u64>,
     /// The jobs.
-    pub inputs: Arc<Vec<PrecheckInput>>,
+    pub work: Arc<PrecheckWork>,
 }
 
 /// The pre-check result.
@@ -128,7 +128,7 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
                 target: LOG_TARGET,
                 "precheck-stat kind=shed thread={:?} jobs={} queue_us={}",
                 std::thread::current().name().unwrap_or_default(),
-                job.inputs.len(),
+                job.work.jobs.len(),
                 waited.as_micros(),
             );
             let _ = reply.send(Outcome::Busy);
@@ -147,7 +147,7 @@ fn dispatch(config: PrecheckConfig, rx: Arc<Mutex<Receiver<Queued>>>) {
             "precheck-stat kind=dispatch thread={:?} jobs={} queue_us={} run_us={} spawn={spawn} \
              load={load} outcome={outcome:?}",
             std::thread::current().name().unwrap_or_default(),
-            job.inputs.len(),
+            job.work.jobs.len(),
             waited.as_micros(),
             started.elapsed().as_micros(),
         );
@@ -208,7 +208,7 @@ impl Slot {
                 }
             }
         }
-        match worker.request(&Request::Verify(job.inputs.clone()), config.timeout) {
+        match worker.request(&Request::Verify(job.work.clone()), config.timeout) {
             Ok(Response::Verified(verdict)) => match verdict {
                 Verdict::Valid => Outcome::Valid,
                 Verdict::Invalid(e) => Outcome::Invalid(e),
@@ -296,7 +296,7 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use verifier_precheck_runtime_api::PrecheckOp;
+    use verifier_precheck_runtime_api::{PrecheckJob, PrecheckOp};
 
     // Frames of `Response::Loaded(Ok(()))` and `Response::Verified(Verdict::Valid)`.
     const LOADED: &str = r"\002\000\000\000\000\000";
@@ -320,14 +320,17 @@ mod tests {
             code_hash: vec![1],
             code: Arc::new(vec![0; 16]),
             heap_pages: None,
-            inputs: Arc::new(vec![PrecheckInput {
-                verifier: 1,
-                op: PrecheckOp::RegisterVk,
-                vk: vec![],
-                proof: vec![],
-                pubs: vec![],
+            work: Arc::new(PrecheckWork {
+                vks: vec![vec![]],
                 state: vec![],
-            }]),
+                jobs: vec![PrecheckJob {
+                    verifier: 1,
+                    op: PrecheckOp::RegisterVk,
+                    vk: 0,
+                    proof: vec![],
+                    pubs: vec![],
+                }],
+            }),
         }
     }
 

@@ -34,8 +34,8 @@ use sp_runtime::{
 use sp_state_machine::backend::BackendRuntimeCode;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use verifier_precheck_runtime_api::{
-    ExtractError, VerifierPrecheckApi, PRECHECK_BUSY, PRECHECK_TIMEOUT, PRECHECK_TRAPPED,
-    PRECHECK_UNKNOWN_VK,
+    ExtractError, VerifierPrecheckApi, PRECHECK_BUSY, PRECHECK_EXTRACT_FAILED, PRECHECK_TIMEOUT,
+    PRECHECK_TRAPPED, PRECHECK_UNKNOWN_VK,
 };
 
 type Hash = <Block as BlockT>::Hash;
@@ -201,13 +201,14 @@ impl PrecheckChainApi {
             Ok(Some(job)) => job,
             Ok(None) => return Ok(valid),
             Err(e) => {
-                log::debug!(target: LOG_TARGET, "dropping extrinsic {hash:?}: {e:?}");
+                // Debug only: an attacker can cause one per extrinsic.
+                log::debug!(target: LOG_TARGET, "dropping extrinsic {hash:?}: {e}");
                 return Err(extract_rejection(&e));
             }
         };
         let prepared = start.elapsed();
-        let jobs = job.inputs.len();
-        let stateless = job.inputs.iter().all(|input| input.state.is_empty());
+        let jobs = job.work.jobs.len();
+        let stateless = job.work.state.is_empty();
         let outcome = self.precheck.check(job).await;
         log::debug!(
             target: LOG_TARGET,
@@ -234,23 +235,24 @@ impl PrecheckChainApi {
 
     /// Build the pre-check job for `uxt` to run with `runtime`. `None` if there's nothing to
     /// check. Fails if the work of `uxt` cannot be collected.
-    fn prepare(&self, runtime: &RuntimeInfo, uxt: &Extrinsic) -> Result<Option<Job>, ExtractError> {
+    fn prepare(
+        &self,
+        runtime: &RuntimeInfo,
+        uxt: &Extrinsic,
+    ) -> Result<Option<Job>, ExtractFailure> {
         let api = self.client.runtime_api();
-        let inputs = match api.extract(runtime.at, uxt.clone()) {
-            Ok(Ok(inputs)) if inputs.is_empty() => return Ok(None),
-            Ok(Ok(inputs)) => inputs,
-            Ok(Err(e)) => return Err(e),
-            Err(e) => {
-                log::warn!(target: LOG_TARGET, "cannot extract the proofs: {e}");
-                return Ok(None);
-            }
+        let work = match api.extract(runtime.at, uxt.clone()) {
+            Ok(Ok(work)) if work.jobs.is_empty() => return Ok(None),
+            Ok(Ok(work)) => work,
+            Ok(Err(e)) => return Err(ExtractFailure::Rejected(e)),
+            Err(e) => return Err(ExtractFailure::Failed(e.to_string())),
         };
         Ok(match self.code(runtime) {
             Ok(code) => Some(Job {
                 code_hash: runtime.code_hash.as_ref().to_vec(),
                 code,
                 heap_pages: runtime.heap_pages,
-                inputs: Arc::new(inputs),
+                work: Arc::new(work),
             }),
             Err(e) => {
                 log::warn!(target: LOG_TARGET, "cannot read the runtime code: {e}");
@@ -326,14 +328,38 @@ fn rejection(outcome: &Outcome, passed: bool) -> Option<TransactionValidityError
     }
 }
 
+/// Why the verification work of an extrinsic cannot be collected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExtractFailure {
+    /// The runtime refused to collect it.
+    Rejected(ExtractError),
+    /// The runtime call failed (e.g. it trapped).
+    Failed(String),
+}
+
+impl std::fmt::Display for ExtractFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(e) => write!(f, "{e:?}"),
+            Self::Failed(e) => write!(f, "cannot extract the proofs: {e}"),
+        }
+    }
+}
+
 /// The error that rejects an extrinsic whose verification work cannot be collected.
-fn extract_rejection(error: &ExtractError) -> TransactionValidityError {
-    match error {
+fn extract_rejection(failure: &ExtractFailure) -> TransactionValidityError {
+    match failure {
         // Fail closed also for the extrinsics already in the pool: the key can be registered
         // by another extrinsic of the block we author, and the proof would be verified there
         // without any pre-check. Don't ban: it can be submitted again once the key is
         // registered.
-        ExtractError::UnknownVk { .. } => UnknownTransaction::Custom(PRECHECK_UNKNOWN_VK).into(),
+        ExtractFailure::Rejected(ExtractError::UnknownVk { .. }) => {
+            UnknownTransaction::Custom(PRECHECK_UNKNOWN_VK).into()
+        }
+        // Fail closed: the extrinsic can make the extraction fail (e.g. by running it out of
+        // heap), and its proofs would otherwise reach our blocks without any pre-check. Don't
+        // ban: the cause can also be unrelated to the extrinsic.
+        ExtractFailure::Failed(_) => UnknownTransaction::Custom(PRECHECK_EXTRACT_FAILED).into(),
     }
 }
 
@@ -504,13 +530,21 @@ mod tests {
 
     #[test]
     fn drop_proofs_with_an_unknown_vk_without_banning_them() {
-        let error = ExtractError::UnknownVk {
+        let error = ExtractFailure::Rejected(ExtractError::UnknownVk {
             verifier: 1,
             hash: Default::default(),
-        };
+        });
         assert_eq!(
             extract_rejection(&error),
             UnknownTransaction::Custom(PRECHECK_UNKNOWN_VK).into()
+        );
+    }
+
+    #[test]
+    fn drop_extrinsics_whose_work_cannot_be_extracted_without_banning_them() {
+        assert_eq!(
+            extract_rejection(&ExtractFailure::Failed("out of heap".into())),
+            UnknownTransaction::Custom(PRECHECK_EXTRACT_FAILED).into()
         );
     }
 

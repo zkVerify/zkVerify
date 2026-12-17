@@ -16,18 +16,17 @@
 //! Runtime API used by the node to run the verification work contained in an extrinsic in a
 //! sandbox, with a wall-clock limit, before admitting it in the transaction pool.
 //!
-//! - [`VerifierPrecheckApi::extract`] runs in the node against the chain state and collects
-//!   self-contained [`PrecheckInput`]s.
+//! - [`VerifierPrecheckApi::extract`] runs in the node against the chain state and collects the
+//!   [`PrecheckWork`] of an extrinsic, which carries the keys and the storage entries once.
 //! - [`VerifierPrecheckApi::verify`] runs in a separate worker process, without any chain state
-//!   but the one carried by the input.
+//!   but the one carried by the input: each job of the work is run as a self-contained
+//!   [`PrecheckInput`], built by [`PrecheckWork::input`].
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
-
-pub use pallet_verifiers::precheck::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
+pub use pallet_verifiers::precheck::{
+    ExtractError, PrecheckError, PrecheckInput, PrecheckJob, PrecheckOp, PrecheckWork,
+};
 
 /// The name of the runtime function that implements [`VerifierPrecheckApi::verify`].
 pub const VERIFY_METHOD: &str = "VerifierPrecheckApi_verify";
@@ -43,12 +42,16 @@ pub const PRECHECK_BUSY: u8 = 202;
 /// not registered yet: the extrinsic is dropped without being banned, so it can be submitted
 /// again once the key is registered.
 pub const PRECHECK_UNKNOWN_VK: u8 = 203;
+/// `UnknownTransaction::Custom` code used when `extract` fails to run: the extrinsic can cause
+/// it (e.g. by running the runtime out of heap), so it's not admitted without a pre-check, but
+/// it's dropped without being banned, since the cause can also be unrelated to the extrinsic.
+pub const PRECHECK_EXTRACT_FAILED: u8 = 204;
 
 sp_api::decl_runtime_apis! {
     #[api_version(1)]
     pub trait VerifierPrecheckApi {
         /// Collect the verification work contained in the extrinsic, also when nested in
-        /// batch, proxy, multisig or sudo calls. Empty if there is nothing to verify.
+        /// batch, proxy, multisig or sudo calls. No jobs if there is nothing to verify.
         ///
         /// Fails if a proof references a verification key that is neither registered in the
         /// state nor registered earlier in the same extrinsic: the extrinsic must not be
@@ -58,9 +61,10 @@ sp_api::decl_runtime_apis! {
         /// Call it only on an extrinsic that passed `TaggedTransactionQueue::validate_transaction`:
         /// the runtime API arguments are decoded without a depth limit, and the walk into the
         /// nested calls relies on `frame_support::MAX_EXTRINSIC_DEPTH` being already enforced.
-        fn extract(xt: Block::Extrinsic) -> Result<Vec<PrecheckInput>, ExtractError>;
+        fn extract(xt: Block::Extrinsic) -> Result<PrecheckWork, ExtractError>;
 
-        /// Run a job returned by `extract`. It must not depend on any state but `input.state`.
+        /// Run a job of the work returned by `extract`, built by [`PrecheckWork::input`]. It
+        /// must not depend on any state but `input.state`.
         fn verify(input: PrecheckInput) -> Result<(), PrecheckError>;
     }
 }

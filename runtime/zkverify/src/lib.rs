@@ -1757,7 +1757,7 @@ impl_runtime_apis! {
         fn extract(
             xt: <Block as BlockT>::Extrinsic,
         ) -> Result<
-            Vec<verifier_precheck_runtime_api::PrecheckInput>,
+            verifier_precheck_runtime_api::PrecheckWork,
             verifier_precheck_runtime_api::ExtractError,
         > {
             precheck::extract(&xt.function)

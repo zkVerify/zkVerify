@@ -25,7 +25,7 @@ use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode, WrappedRuntimeCode
 use sp_state_machine::BasicExternalities;
 use sp_storage::Storage;
 use std::sync::Arc;
-use verifier_precheck_runtime_api::{PrecheckError, PrecheckInput, VERIFY_METHOD};
+use verifier_precheck_runtime_api::{PrecheckError, PrecheckWork, VERIFY_METHOD};
 
 struct Loaded {
     executor: FullWasmExecutor,
@@ -77,14 +77,20 @@ impl Loaded {
         })
     }
 
-    fn verify(&self, inputs: &[PrecheckInput]) -> Verdict {
+    fn verify(&self, work: &PrecheckWork) -> Verdict {
+        let storage = Storage {
+            top: work.state.iter().cloned().collect(),
+            children_default: Default::default(),
+        };
         self.with_runtime_code(|runtime_code| {
-            for input in inputs {
+            for job in &work.jobs {
+                // Each job runs alone, with its own copy of the key and of the state: the work
+                // carries them once, so the copies never pile up in the runtime heap.
+                let Some(input) = work.input(job) else {
+                    return Verdict::Trapped(format!("no key with index {}", job.vk));
+                };
                 let data = input.encode();
-                let mut ext = BasicExternalities::new(Storage {
-                    top: input.state.iter().cloned().collect(),
-                    children_default: Default::default(),
-                });
+                let mut ext = BasicExternalities::new(storage.clone());
                 let (res, _) = self.executor.call(
                     &mut ext,
                     runtime_code,
@@ -127,8 +133,8 @@ pub fn run_worker() -> Result<(), String> {
                         .map(|l| loaded = Some(l)),
                 )
             }
-            Request::Verify(inputs) => Response::Verified(match &loaded {
-                Some(l) => l.verify(&inputs),
+            Request::Verify(work) => Response::Verified(match &loaded {
+                Some(l) => l.verify(&work),
                 None => Verdict::Trapped("no runtime loaded".into()),
             }),
         };

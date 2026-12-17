@@ -44,6 +44,8 @@ pub trait Chain: Send + Sync {
     fn has_state(&self, hash: H256) -> bool;
     /// The header of the block is known.
     fn has_header(&self, hash: H256) -> bool;
+    /// Compile the runtime of the state of `at`, if it's not cached yet.
+    fn load_runtime(&self, at: H256);
 }
 
 impl Chain for Arc<FullClient> {
@@ -59,6 +61,13 @@ impl Chain for Arc<FullClient> {
     fn has_header(&self, hash: H256) -> bool {
         // On error let the client decide.
         !matches!(self.status(hash), Ok(sp_blockchain::BlockStatus::Unknown))
+    }
+
+    fn load_runtime(&self, at: H256) {
+        // On error the import reports it.
+        if let Err(e) = self.runtime_version_at(at) {
+            log::debug!(target: LOG_TARGET, "cannot load the runtime at {at:?}: {e}");
+        }
     }
 }
 
@@ -217,6 +226,9 @@ where
         };
         // Kept in case the block is deferred: the inner import takes the block.
         let deferred = (block.origin, incoming(hash, &block));
+        // The block runs with the code of its parent: compile it now, so that the deadline
+        // doesn't count it (the first block after a runtime upgrade or a restart).
+        self.chain.load_runtime(*block.header.parent_hash());
         let started = Instant::now();
         let deadline = started + timeout;
         let mut expired = false;
@@ -346,6 +358,10 @@ mod tests {
         stateless: bool,
         /// The blocks that the client doesn't have.
         unknown: Arc<Mutex<Vec<H256>>>,
+        /// The time to compile a runtime.
+        load: Duration,
+        /// The blocks whose runtime was loaded.
+        loaded: Arc<Mutex<Vec<H256>>>,
     }
 
     impl Chain for TestChain {
@@ -359,6 +375,11 @@ mod tests {
 
         fn has_header(&self, hash: H256) -> bool {
             !self.unknown.lock().contains(&hash)
+        }
+
+        fn load_runtime(&self, at: H256) {
+            std::thread::sleep(self.load);
+            self.loaded.lock().push(at);
         }
     }
 
@@ -535,6 +556,21 @@ mod tests {
             Ok(ImportResult::Imported(_))
         ));
         assert_eq!(t.imported(), 1);
+    }
+
+    #[test]
+    fn not_count_the_runtime_compilation() {
+        let t = test(TestChain {
+            load: SLOW,
+            ..Default::default()
+        });
+        let parent = H256::repeat_byte(1);
+        let block = header(1, parent);
+        assert!(matches!(
+            t.import(&block, BlockOrigin::NetworkBroadcast),
+            Ok(ImportResult::Imported(_))
+        ));
+        assert_eq!(*t.chain.loaded.lock(), vec![parent]);
     }
 
     #[test]

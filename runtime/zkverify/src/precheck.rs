@@ -21,18 +21,24 @@ use crate::{
     SettlementPlonky2Pallet, SettlementRisc0Pallet, SettlementSp1Pallet, SettlementTeePallet,
     SettlementUltrahonkPallet, SettlementUltraplonkPallet, TeeCaNames,
 };
-use alloc::vec::Vec;
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 use codec::DecodeAll;
 use frame_support::traits::PalletInfoAccess;
 use pallet_tee_verifier::CaNameProvider;
+use pallet_verifiers::precheck::{PrecheckCall, PrecheckVk};
 use sp_core::H256;
-use verifier_precheck_runtime_api::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
+use verifier_precheck_runtime_api::{
+    ExtractError, PrecheckError, PrecheckInput, PrecheckJob, PrecheckOp, PrecheckWork,
+};
 
 /// Collect the verification work contained in `call`.
-pub fn extract(call: &RuntimeCall) -> Result<Vec<PrecheckInput>, ExtractError> {
+pub fn extract(call: &RuntimeCall) -> Result<PrecheckWork, ExtractError> {
     let mut collector = Collector::default();
     collector.collect(call)?;
-    Ok(collector.jobs.into_iter().map(|(input, _)| input).collect())
+    Ok(collector.finish())
 }
 
 /// Call `$m!` with the given arguments, in square brackets, followed by the verifier pallets
@@ -94,12 +100,48 @@ fn vk_hash(verifier: u8, vk: &[u8]) -> Option<H256> {
     None
 }
 
-/// The work collected so far while walking an extrinsic.
+/// The SCALE encoded key registered with `hash` in the state of the verifier pallet with index
+/// `verifier`.
+fn stored_vk(verifier: u8, hash: &H256) -> Option<Vec<u8>> {
+    for_each_verifier!(return_by_index, verifier, precheck_stored_vk, hash);
+    None
+}
+
+/// The index of the verifier pallet that `call` belongs to, and its verification work, if any.
+fn verifier_call(call: &RuntimeCall) -> Option<(u8, PrecheckCall)> {
+    macro_rules! extract {
+        ([] $($pallet:ident),+ $(,)?) => {
+            $(
+                if let RuntimeCall::$pallet(c) = call {
+                    return $pallet::precheck_extract(c).map(|work| (index::<$pallet>(), work));
+                }
+            )+
+        };
+    }
+    for_each_verifier!(extract);
+    None
+}
+
+/// The work collected so far while walking an extrinsic. The keys and the storage entries are
+/// stored once, however many jobs use them: the extrinsic pays for the jobs it contains, but
+/// not for the copies of the data they share, and the wrapper calls whose weight leaves out the
+/// wrapped call (as `as_multi` with a low `max_weight`) don't even pay for the jobs.
 #[derive(Default)]
 struct Collector {
-    /// The jobs, in dispatch order. A `register_vk` job also carries the hash of its key once
-    /// [`Self::registered_vk`] has computed it.
-    jobs: Vec<(PrecheckInput, Option<H256>)>,
+    work: PrecheckWork,
+    /// The keys resolved so far by hash: their index in `work.vks`, and if the job must validate
+    /// them, by verifier and hash.
+    resolved: BTreeMap<(u8, H256), (u32, bool)>,
+    /// The keys registered by the calls walked so far, whose hash has been computed: their index
+    /// in `work.vks`, by verifier and hash.
+    registered: BTreeMap<(u8, H256), u32>,
+    /// The keys registered by the calls walked so far, whose hash has not been computed yet: the
+    /// verifier and their index in `work.vks`.
+    unhashed: Vec<(u8, u32)>,
+    /// The storage entries read so far, also the missing ones.
+    state: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// The keys whose TEE state has been read.
+    tee_vks: BTreeSet<u32>,
 }
 
 impl Collector {
@@ -136,70 +178,122 @@ impl Collector {
                 | pallet_sudo::Call::sudo_unchecked_weight { call, .. }
                 | pallet_sudo::Call::sudo_as { call, .. },
             ) => self.collect(call),
-            _ => {
-                if let Some(mut input) = self.verifier_input(call)? {
-                    if matches!(call, RuntimeCall::SettlementTeePallet(_)) {
-                        input.state = tee_state(&input.vk);
-                    }
-                    self.jobs.push((input, None));
-                }
-                Ok(())
+            _ => match verifier_call(call) {
+                Some((verifier, work)) => self.push(verifier, work),
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// Add the job of a verifier call.
+    fn push(&mut self, verifier: u8, call: PrecheckCall) -> Result<(), ExtractError> {
+        let (op, vk, proof, pubs) = match call {
+            PrecheckCall::RegisterVk { vk } => {
+                let vk = self.add_vk(vk);
+                self.unhashed.push((verifier, vk));
+                (PrecheckOp::RegisterVk, vk, Vec::new(), Vec::new())
             }
+            PrecheckCall::SubmitProof { vk, proof, pubs } => {
+                let (vk, validate_vk) = match vk {
+                    PrecheckVk::Inline(vk) => (self.add_vk(vk), true),
+                    PrecheckVk::Hash(hash) => self.resolve(verifier, hash)?,
+                };
+                (PrecheckOp::SubmitProof { validate_vk }, vk, proof, pubs)
+            }
+        };
+        if verifier == index::<SettlementTeePallet>() {
+            self.read_tee_state(vk);
         }
+        self.work.jobs.push(PrecheckJob {
+            verifier,
+            op,
+            vk,
+            proof,
+            pubs,
+        });
+        Ok(())
     }
 
-    /// The verification work of `call`, if it's a verifier call.
-    fn verifier_input(
-        &mut self,
-        call: &RuntimeCall,
-    ) -> Result<Option<PrecheckInput>, ExtractError> {
-        macro_rules! extract {
-            ([] $($pallet:ident),+ $(,)?) => {
-                $(
-                    if let RuntimeCall::$pallet(c) = call {
-                        let verifier = index::<$pallet>();
-                        return $pallet::precheck_extract(verifier, c, |hash| {
-                            self.registered_vk(verifier, hash)
-                        });
-                    }
-                )+
-            };
-        }
-        for_each_verifier!(extract);
-        Ok(None)
+    /// Store a new key, and return its index.
+    fn add_vk(&mut self, vk: Vec<u8>) -> u32 {
+        let index = u32::try_from(self.work.vks.len())
+            .expect("each key comes from a call of the extrinsic, far fewer than u32::MAX; qed");
+        self.work.vks.push(vk);
+        index
     }
 
-    /// The SCALE encoded key with the given hash, if a call walked so far registers it in the
-    /// pallet with index `verifier`.
+    /// The key with the given hash in the verifier pallet with index `verifier`, and if the job
+    /// must validate it. Fails if it's neither registered in the state nor by a call walked so
+    /// far.
+    fn resolve(&mut self, verifier: u8, hash: H256) -> Result<(u32, bool), ExtractError> {
+        if let Some(resolved) = self.resolved.get(&(verifier, hash)) {
+            return Ok(*resolved);
+        }
+        let resolved = match stored_vk(verifier, &hash) {
+            Some(vk) => (self.add_vk(vk), false),
+            // The registration validates the key before the proof is verified: do the same,
+            // the key has not been validated yet.
+            None => (
+                self.registered_vk(verifier, &hash)
+                    .ok_or(ExtractError::UnknownVk { verifier, hash })?,
+                true,
+            ),
+        };
+        self.resolved.insert((verifier, hash), resolved);
+        Ok(resolved)
+    }
+
+    /// The index of the key with the given hash, if a call walked so far registers it in the
+    /// pallet with index `verifier`. Each key is hashed at most once.
     ///
     /// The registration may not be in effect when the proof is dispatched (it failed, or it was
     /// in a branch that was rolled back): the proof then fails before any verification, and
     /// pre-checking it anyway is harmless, since the hash identifies the key.
-    fn registered_vk(&mut self, verifier: u8, hash: &H256) -> Option<Vec<u8>> {
-        self.jobs.iter_mut().find_map(|(input, cached)| {
-            if input.op != PrecheckOp::RegisterVk || input.verifier != verifier {
-                return None;
+    fn registered_vk(&mut self, verifier: u8, hash: &H256) -> Option<u32> {
+        for (v, index) in self.unhashed.drain(..) {
+            let vk = usize::try_from(index)
+                .ok()
+                .and_then(|i| self.work.vks.get(i));
+            if let Some(h) = vk.and_then(|vk| vk_hash(v, vk)) {
+                // The first registration wins, as it would at dispatch.
+                self.registered.entry((v, h)).or_insert(index);
             }
-            if cached.is_none() {
-                *cached = vk_hash(verifier, &input.vk);
-            }
-            (cached.as_ref() == Some(hash)).then(|| input.vk.clone())
-        })
+        }
+        self.registered.get(&(verifier, *hash)).copied()
     }
-}
 
-/// The TEE verifier reads the current time and the CRL of the vk's CA: ship the raw storage
-/// entries along with the job.
-fn tee_state(vk: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut keys = Vec::from([pallet_timestamp::Now::<Runtime>::hashed_key().to_vec()]);
-    if let Ok(vk) = pallet_tee_verifier::Vk::decode_all(&mut &vk[..]) {
-        let name: Result<pallet_crl::CaName<Runtime>, _> =
-            TeeCaNames::ca_name_for(&vk).as_bytes().to_vec().try_into();
-        if let Ok(name) = name {
-            keys.push(pallet_crl::Revoked::<Runtime>::hashed_key_for(&name));
+    /// The TEE verifier reads the current time and the CRL of the CA of the key with index
+    /// `vk`: read the raw storage entries, once for all the jobs.
+    fn read_tee_state(&mut self, vk: u32) {
+        if !self.tee_vks.insert(vk) {
+            return;
+        }
+        let mut keys = Vec::from([pallet_timestamp::Now::<Runtime>::hashed_key().to_vec()]);
+        let vk = usize::try_from(vk)
+            .ok()
+            .and_then(|i| self.work.vks.get(i))
+            .and_then(|vk| pallet_tee_verifier::Vk::decode_all(&mut &vk[..]).ok());
+        if let Some(vk) = vk {
+            let name: Result<pallet_crl::CaName<Runtime>, _> =
+                TeeCaNames::ca_name_for(&vk).as_bytes().to_vec().try_into();
+            if let Ok(name) = name {
+                keys.push(pallet_crl::Revoked::<Runtime>::hashed_key_for(&name));
+            }
+        }
+        for key in keys {
+            self.state
+                .entry(key)
+                .or_insert_with_key(|k| sp_io::storage::get(k).map(|v| v.to_vec()));
         }
     }
-    keys.into_iter()
-        .filter_map(|k| sp_io::storage::get(&k).map(|v| (k, v.to_vec())))
-        .collect()
+
+    /// The work collected, with the storage entries that exist.
+    fn finish(mut self) -> PrecheckWork {
+        self.work.state = self
+            .state
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect();
+        self.work
+    }
 }
