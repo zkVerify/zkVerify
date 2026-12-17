@@ -826,7 +826,7 @@ fn verifier_can_define_its_own_storage_version(mut test_ext: sp_io::TestExternal
 
 mod precheck_should {
     use super::*;
-    use crate::precheck::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
+    use crate::precheck::{PrecheckCall, PrecheckError, PrecheckInput, PrecheckOp, PrecheckVk};
     use registered_vk::*;
 
     type Call = super::Call<Test, FakeVerifier>;
@@ -841,8 +841,27 @@ mod precheck_should {
         }
     }
 
-    fn extract(call: &Call) -> Option<PrecheckInput> {
-        FakeVerifierPallet::precheck_extract(VERIFIER, call, |_| None).expect("known vk")
+    fn extract(call: &Call) -> Option<PrecheckCall> {
+        FakeVerifierPallet::precheck_extract(call)
+    }
+
+    /// The job of a `submit_proof` with an inline key, as the runtime builds it.
+    fn input(call: &Call) -> PrecheckInput {
+        match extract(call) {
+            Some(PrecheckCall::SubmitProof {
+                vk: PrecheckVk::Inline(vk),
+                proof,
+                pubs,
+            }) => PrecheckInput {
+                verifier: VERIFIER,
+                op: PrecheckOp::SubmitProof { validate_vk: true },
+                vk,
+                proof,
+                pubs,
+                state: vec![],
+            },
+            other => panic!("not a submit_proof with an inline vk: {other:?}"),
+        }
     }
 
     #[rstest]
@@ -850,58 +869,37 @@ mod precheck_should {
         test_ext.execute_with(|| {
             assert_eq!(
                 extract(&submit(VkOrHash::from_vk(42), 3, 4)),
-                Some(PrecheckInput {
-                    verifier: VERIFIER,
-                    op: PrecheckOp::SubmitProof { validate_vk: true },
-                    vk: 42_u64.encode(),
+                Some(PrecheckCall::SubmitProof {
+                    vk: PrecheckVk::Inline(42_u64.encode()),
                     proof: 3_u64.encode(),
                     pubs: 4_u64.encode(),
-                    state: vec![],
                 })
             );
         });
     }
 
     #[rstest]
-    fn extract_submit_proof_with_registered_vk(mut def_vk: sp_io::TestExternalities) {
-        def_vk.execute_with(|| {
-            let input = extract(&submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 3))
-                .expect("registered vk");
-            assert_eq!(input.op, PrecheckOp::SubmitProof { validate_vk: false });
-            assert_eq!(input.vk, REGISTERED_VK.encode());
-        });
-    }
-
-    #[rstest]
-    fn fail_to_extract_unknown_vk_hash(mut test_ext: sp_io::TestExternalities) {
+    fn extract_submit_proof_by_hash(mut test_ext: sp_io::TestExternalities) {
         test_ext.execute_with(|| {
             assert_eq!(
-                FakeVerifierPallet::precheck_extract(
-                    VERIFIER,
-                    &submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 3),
-                    |_| None
-                ),
-                Err(ExtractError::UnknownVk {
-                    verifier: VERIFIER,
-                    hash: REGISTERED_VK_HASH
+                extract(&submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 4)),
+                Some(PrecheckCall::SubmitProof {
+                    vk: PrecheckVk::Hash(REGISTERED_VK_HASH),
+                    proof: 3_u64.encode(),
+                    pubs: 4_u64.encode(),
                 })
             );
         });
     }
 
     #[rstest]
-    fn extract_submit_proof_with_pending_vk(mut test_ext: sp_io::TestExternalities) {
-        test_ext.execute_with(|| {
-            let input = FakeVerifierPallet::precheck_extract(
-                VERIFIER,
-                &submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 3),
-                |h| (*h == REGISTERED_VK_HASH).then(|| REGISTERED_VK.encode()),
-            )
-            .expect("pending vk")
-            .expect("submit_proof");
-            // Not validated yet: the registration is in the same extrinsic.
-            assert_eq!(input.op, PrecheckOp::SubmitProof { validate_vk: true });
-            assert_eq!(input.vk, REGISTERED_VK.encode());
+    fn read_the_registered_vk(mut def_vk: sp_io::TestExternalities) {
+        def_vk.execute_with(|| {
+            assert_eq!(
+                FakeVerifierPallet::precheck_stored_vk(&REGISTERED_VK_HASH),
+                Some(REGISTERED_VK.encode())
+            );
+            assert_eq!(FakeVerifierPallet::precheck_stored_vk(&H256::zero()), None);
         });
     }
 
@@ -917,9 +915,12 @@ mod precheck_should {
     #[rstest]
     fn extract_register_vk(mut test_ext: sp_io::TestExternalities) {
         test_ext.execute_with(|| {
-            let input = extract(&Call::register_vk { vk: Box::new(42) }).expect("register_vk");
-            assert_eq!(input.op, PrecheckOp::RegisterVk);
-            assert_eq!(input.vk, 42_u64.encode());
+            assert_eq!(
+                extract(&Call::register_vk { vk: Box::new(42) }),
+                Some(PrecheckCall::RegisterVk {
+                    vk: 42_u64.encode()
+                })
+            );
         });
     }
 
@@ -950,8 +951,7 @@ mod precheck_should {
     ) {
         test_ext.execute_with(|| {
             let call = submit(vk_or_hash.clone(), proof, pubs);
-            let input = extract(&call).expect("submit_proof");
-            assert_eq!(FakeVerifierPallet::precheck_run(&input), expected);
+            assert_eq!(FakeVerifierPallet::precheck_run(&input(&call)), expected);
             assert_eq!(
                 FakeVerifierPallet::submit_proof(
                     RuntimeOrigin::signed(USER_1),

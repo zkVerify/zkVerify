@@ -19,6 +19,11 @@
 //! [`crate::Pallet::precheck_extract`]) and runs it (see [`crate::Pallet::precheck_run`]) in a
 //! separate process with a wall-clock limit before admitting the extrinsic in the transaction
 //! pool. Nothing here is used during block execution.
+//!
+//! The extracted [`PrecheckWork`] carries the data that more jobs can share, the verification
+//! keys and the storage entries, only once: its size can't grow faster than the length of the
+//! extrinsic, plus the distinct registered keys that the extrinsic references. Each job is run
+//! as a self-contained [`PrecheckInput`], built by [`PrecheckWork::input`].
 
 use alloc::vec::Vec;
 use codec::{Decode, DecodeAll, Encode};
@@ -35,6 +40,75 @@ pub enum PrecheckOp {
         /// The key was provided inline, so `submit_proof` also validates it.
         validate_vk: bool,
     },
+}
+
+/// Where a `submit_proof` takes its verification key from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrecheckVk {
+    /// The SCALE encoded key, provided inline.
+    Inline(Vec<u8>),
+    /// The hash of a registered key, in the state or earlier in the same extrinsic.
+    Hash(H256),
+}
+
+/// The verification work of a verifier call, before its key is resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrecheckCall {
+    /// `register_vk`, with the SCALE encoded key.
+    RegisterVk {
+        /// The SCALE encoded key.
+        vk: Vec<u8>,
+    },
+    /// `submit_proof`.
+    SubmitProof {
+        /// The key.
+        vk: PrecheckVk,
+        /// The SCALE encoded proof.
+        proof: Vec<u8>,
+        /// The SCALE encoded public inputs.
+        pubs: Vec<u8>,
+    },
+}
+
+/// A verification job of a [`PrecheckWork`]: it references its key in [`PrecheckWork::vks`].
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub struct PrecheckJob {
+    /// The index of the verifier pallet in the runtime.
+    pub verifier: u8,
+    /// The work to do.
+    pub op: PrecheckOp,
+    /// The index of the key in [`PrecheckWork::vks`].
+    pub vk: u32,
+    /// The SCALE encoded proof (empty for [`PrecheckOp::RegisterVk`]).
+    pub proof: Vec<u8>,
+    /// The SCALE encoded public inputs (empty for [`PrecheckOp::RegisterVk`]).
+    pub pubs: Vec<u8>,
+}
+
+/// The verification work of an extrinsic, with the data shared by its jobs carried once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub struct PrecheckWork {
+    /// The SCALE encoded verification keys, each one once.
+    pub vks: Vec<Vec<u8>>,
+    /// The raw storage entries read by the verifiers, each one once.
+    pub state: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The jobs, in dispatch order.
+    pub jobs: Vec<PrecheckJob>,
+}
+
+impl PrecheckWork {
+    /// The self-contained input to run `job` with, carrying the whole state. `None` if its key
+    /// is not in [`Self::vks`].
+    pub fn input(&self, job: &PrecheckJob) -> Option<PrecheckInput> {
+        Some(PrecheckInput {
+            verifier: job.verifier,
+            op: job.op.clone(),
+            vk: self.vks.get(usize::try_from(job.vk).ok()?)?.clone(),
+            proof: job.proof.clone(),
+            pubs: job.pubs.clone(),
+            state: self.state.clone(),
+        })
+    }
 }
 
 /// A self-contained verification job: it carries everything needed to run it without access to

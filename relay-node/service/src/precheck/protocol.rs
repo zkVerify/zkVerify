@@ -21,7 +21,7 @@ use std::{
     io::{self, Read, Write},
     sync::Arc,
 };
-use verifier_precheck_runtime_api::PrecheckInput;
+use verifier_precheck_runtime_api::PrecheckWork;
 
 /// The maximum size of a message: the runtime code is the biggest one.
 const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
@@ -37,7 +37,7 @@ pub(super) enum Request {
         cache_path: Option<String>,
     },
     /// Run all the jobs, stopping at the first failure.
-    Verify(Arc<Vec<PrecheckInput>>),
+    Verify(Arc<PrecheckWork>),
 }
 
 #[derive(Debug, Encode, Decode)]

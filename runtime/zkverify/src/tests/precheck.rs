@@ -20,11 +20,20 @@ use frame_support::{traits::GetCallMetadata, BoundedVec};
 use pallet_verifiers::VkOrHash;
 use sp_core::H256;
 use sp_runtime::{traits::Dispatchable, AccountId32, MultiAddress};
-use verifier_precheck_runtime_api::{ExtractError, PrecheckError, PrecheckInput, PrecheckOp};
+use verifier_precheck_runtime_api::{
+    ExtractError, PrecheckError, PrecheckInput, PrecheckOp, PrecheckWork,
+};
 
-/// The work of a call whose keys are all known.
+/// The jobs of a call whose keys are all known, as the worker runs them.
 fn extract(call: &RuntimeCall) -> Vec<PrecheckInput> {
-    try_extract(call).expect("known vk")
+    inputs(&try_extract(call).expect("known vk"))
+}
+
+fn inputs(work: &PrecheckWork) -> Vec<PrecheckInput> {
+    work.jobs
+        .iter()
+        .map(|job| work.input(job).expect("the key is in the work"))
+        .collect()
 }
 
 const SP1_VK: H256 = H256::repeat_byte(2);
@@ -47,7 +56,7 @@ fn risc0_register(vk: H256) -> RuntimeCall {
     RuntimeCall::SettlementRisc0Pallet(pallet_verifiers::Call::register_vk { vk: Box::new(vk) })
 }
 
-fn unknown_sp1_vk() -> Result<Vec<PrecheckInput>, ExtractError> {
+fn unknown_sp1_vk() -> Result<PrecheckWork, ExtractError> {
     Err(ExtractError::UnknownVk {
         verifier: index::<SettlementSp1Pallet>(),
         hash: sp1_vk_hash(),
@@ -201,6 +210,111 @@ fn resolve_a_vk_hash_registered_earlier_in_the_extrinsic() {
         assert_eq!(inputs[2].verifier, index::<SettlementSp1Pallet>());
         assert_eq!(inputs[2].op, PrecheckOp::SubmitProof { validate_vk: true });
         assert_eq!(inputs[2].vk, SP1_VK.encode());
+    });
+}
+
+#[test]
+fn carry_a_key_once_for_all_its_proofs() {
+    test().execute_with(|| {
+        let hash = sp1_vk_hash();
+        let call = batch(vec![
+            sp1_register(),
+            sp1_submit_by_hash(hash),
+            batch(vec![sp1_submit_by_hash(hash), sp1_submit_by_hash(hash)]),
+        ]);
+
+        let work = try_extract(&call).expect("known vk");
+        assert_eq!(work.vks, vec![SP1_VK.encode()]);
+        assert_eq!(work.jobs.len(), 4);
+        assert!(work.jobs.iter().all(|job| job.vk == 0));
+        // Validated by the registration, and by every proof that uses it before it's in effect.
+        assert!(inputs(&work)[1..]
+            .iter()
+            .all(|input| input.op == PrecheckOp::SubmitProof { validate_vk: true }));
+    });
+}
+
+#[test]
+fn carry_a_key_in_the_state_once_for_all_its_proofs() {
+    test().execute_with(|| {
+        let hash = sp1_vk_hash();
+        pallet_verifiers::Vks::<Runtime, pallet_sp1_verifier::Sp1<Runtime>>::insert(
+            hash,
+            pallet_verifiers::VkEntry::new(SP1_VK),
+        );
+        // Also registered in the extrinsic: the key in the state wins, as at dispatch.
+        let call = batch(vec![
+            sp1_register(),
+            sp1_submit_by_hash(hash),
+            sp1_submit_by_hash(hash),
+        ]);
+
+        let work = try_extract(&call).expect("known vk");
+        assert_eq!(work.vks, vec![SP1_VK.encode(), SP1_VK.encode()]);
+        assert_eq!(work.jobs[1].vk, 1);
+        assert_eq!(work.jobs[2].vk, 1);
+        assert!(inputs(&work)[1..]
+            .iter()
+            .all(|input| input.op == PrecheckOp::SubmitProof { validate_vk: false }));
+    });
+}
+
+/// A TEE key, unsigned but of the largest size.
+fn tee_large_vk() -> pallet_tee_verifier::Vk {
+    let len = pallet_tee_verifier::MAX_VK_LENGTH as usize;
+    pallet_tee_verifier::Vk::Intel {
+        tcb_response: vec![0xaa; len],
+        certificates: vec![0xbb; len],
+    }
+}
+
+fn tee_submit_by_hash(hash: H256) -> RuntimeCall {
+    RuntimeCall::SettlementTeePallet(pallet_verifiers::Call::submit_proof {
+        vk_or_hash: VkOrHash::from_hash(hash),
+        proof: Box::default(),
+        pubs: Box::default(),
+        domain_id: None,
+    })
+}
+
+#[test]
+fn not_grow_the_work_faster_than_the_extrinsic() {
+    test().execute_with(|| {
+        pallet_timestamp::Now::<Runtime>::put(TEE_NOW);
+        let revoked = pallet_crl::RevokedInfo {
+            issuer: vec![1; 256].try_into().unwrap(),
+            serial: vec![2; 32].try_into().unwrap(),
+        };
+        pallet_crl::Revoked::<Runtime>::insert(
+            tee_ca(),
+            BoundedVec::truncate_from(vec![revoked; 100]),
+        );
+        use pallet_verifiers::traits::Verifier;
+        let hash = pallet_tee_verifier::Tee::<Runtime>::vk_hash(&tee_large_vk());
+        // Behind an `as_multi` that never dispatches it, so its weight leaves out the proofs.
+        let mut calls = vec![RuntimeCall::SettlementTeePallet(
+            pallet_verifiers::Call::register_vk {
+                vk: Box::new(tee_large_vk()),
+            },
+        )];
+        calls.extend((0..2_000).map(|_| tee_submit_by_hash(hash)));
+        let call = RuntimeCall::Multisig(pallet_multisig::Call::as_multi {
+            threshold: 2,
+            other_signatories: vec![AccountId32::new([1; 32])],
+            maybe_timepoint: None,
+            call: Box::new(batch(calls)),
+            max_weight: Default::default(),
+        });
+
+        let work = try_extract(&call).expect("known vk");
+        assert_eq!(work.jobs.len(), 2_001);
+        assert_eq!(work.vks.len(), 1);
+        // The time and the CRL, once.
+        assert_eq!(work.state.len(), 2);
+        let crl = pallet_crl::Revoked::<Runtime>::get(tee_ca())
+            .unwrap()
+            .encoded_size();
+        assert!(work.encoded_size() < call.encoded_size() + crl);
     });
 }
 

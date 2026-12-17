@@ -502,65 +502,40 @@ pub mod pallet {
         I: Verifier,
     {
         /// Extract the verification work contained in `call`, if any, for the node-side
-        /// sandboxed pre-check. `verifier` is the index of this pallet in the runtime.
+        /// sandboxed pre-check. The runtime resolves the key hashes, against the state (see
+        /// [`Self::precheck_stored_vk`]) and against the keys registered earlier in the same
+        /// extrinsic.
         ///
-        /// `pending_vk` gives the SCALE encoded verification key with the given hash if an
-        /// earlier call of the same extrinsic registers it: it's used for the hashes that are
-        /// not in the state.
-        ///
-        /// Returns `Ok(None)` when there is nothing to verify or when the verifier is disabled,
-        /// so the call fails at dispatch before any verification. Fails when the call
-        /// references a vk hash that is unknown: another extrinsic of the same block could
-        /// register it, so the lack of the key doesn't mean that there's no work to do.
-        pub fn precheck_extract(
-            verifier: u8,
-            call: &Call<T, I>,
-            pending_vk: impl FnOnce(&H256) -> Option<Vec<u8>>,
-        ) -> Result<Option<crate::precheck::PrecheckInput>, crate::precheck::ExtractError> {
-            use crate::precheck::{ExtractError, PrecheckInput, PrecheckOp};
+        /// Returns `None` when there is nothing to verify or when the verifier is disabled, so
+        /// the call fails at dispatch before any verification.
+        pub fn precheck_extract(call: &Call<T, I>) -> Option<crate::precheck::PrecheckCall> {
+            use crate::precheck::{PrecheckCall, PrecheckVk};
 
             if Self::disabled().unwrap_or_default() {
-                return Ok(None);
+                return None;
             }
-            Ok(match call {
+            match call {
                 Call::submit_proof {
                     vk_or_hash,
                     proof,
                     pubs,
                     ..
-                } => {
-                    let (vk, validate_vk) = match vk_or_hash {
-                        VkOrHash::Hash(h) => match Vks::<T, I>::get(h) {
-                            Some(entry) => (entry.vk.encode(), false),
-                            // The registration validates the key before the proof is
-                            // verified: do the same, the key has not been validated yet.
-                            None => (
-                                pending_vk(h)
-                                    .ok_or(ExtractError::UnknownVk { verifier, hash: *h })?,
-                                true,
-                            ),
-                        },
-                        VkOrHash::Vk(vk) => (vk.encode(), true),
-                    };
-                    Some(PrecheckInput {
-                        verifier,
-                        op: PrecheckOp::SubmitProof { validate_vk },
-                        vk,
-                        proof: proof.encode(),
-                        pubs: pubs.encode(),
-                        state: Default::default(),
-                    })
-                }
-                Call::register_vk { vk } => Some(PrecheckInput {
-                    verifier,
-                    op: PrecheckOp::RegisterVk,
-                    vk: vk.encode(),
-                    proof: Default::default(),
-                    pubs: Default::default(),
-                    state: Default::default(),
+                } => Some(PrecheckCall::SubmitProof {
+                    vk: match vk_or_hash {
+                        VkOrHash::Hash(h) => PrecheckVk::Hash(*h),
+                        VkOrHash::Vk(vk) => PrecheckVk::Inline(vk.encode()),
+                    },
+                    proof: proof.encode(),
+                    pubs: pubs.encode(),
                 }),
+                Call::register_vk { vk } => Some(PrecheckCall::RegisterVk { vk: vk.encode() }),
                 _ => None,
-            })
+            }
+        }
+
+        /// The SCALE encoded verification key registered in the state with `hash`, if any.
+        pub fn precheck_stored_vk(hash: &H256) -> Option<Vec<u8>> {
+            Vks::<T, I>::get(hash).map(|entry| entry.vk.encode())
         }
 
         /// The hash that identifies the SCALE encoded verification key `vk` once registered,
