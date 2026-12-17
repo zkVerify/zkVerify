@@ -18,11 +18,11 @@
 use super::{Job, Outcome, Precheck, LOG_TARGET};
 use crate::{Block, FullClient};
 use codec::Decode;
-use sc_client_api::StorageProvider;
+use parking_lot::Mutex;
 use sc_transaction_pool::{ChainApi, FullChainApi, ValidateTransactionPriority};
 use sp_api::{ApiExt, ProvideRuntimeApi};
 use sp_blockchain::TreeRoute;
-use sp_core::storage::{well_known_keys, StorageKey};
+use sp_core::traits::FetchRuntimeCode;
 use sp_runtime::{
     generic::BlockId,
     traits::{Block as BlockT, NumberFor},
@@ -31,11 +31,8 @@ use sp_runtime::{
         UnknownTransaction,
     },
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use sp_state_machine::backend::BackendRuntimeCode;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use verifier_precheck_runtime_api::{
     ExtractError, VerifierPrecheckApi, PRECHECK_BUSY, PRECHECK_TIMEOUT, PRECHECK_TRAPPED,
     PRECHECK_UNKNOWN_VK,
@@ -48,9 +45,17 @@ type Inner = FullChainApi<FullClient, Block>;
 /// The last runtime code read from the state, identified by the hash of its storage value.
 type CodeCache = Option<(Hash, Arc<Vec<u8>>)>;
 
-/// How many extrinsics each of the two maps of [`Passed`] holds: the default limit of the
-/// pool's ready set.
-const PASSED_CAPACITY: usize = 8_192;
+/// What the pre-check needs to know about the runtime of the block `at`: it's the same for all
+/// the extrinsics validated there.
+#[derive(Clone, Copy)]
+struct RuntimeInfo {
+    at: Hash,
+    /// The hash of the storage value of the runtime code.
+    code_hash: Hash,
+    heap_pages: Option<u64>,
+    /// If the runtime implements `VerifierPrecheckApi`.
+    precheck: bool,
+}
 
 /// An extrinsic and the hash of the runtime code that pre-checked it.
 type PassedKey = (Hash, Hash);
@@ -130,19 +135,29 @@ pub struct PrecheckChainApi {
     inner: Inner,
     client: Arc<FullClient>,
     precheck: Precheck,
+    /// The runtime of the last block validated at: the pool validates its extrinsics in bursts
+    /// at the same block.
+    runtime: Mutex<Option<RuntimeInfo>>,
     code: Mutex<CodeCache>,
     passed: Mutex<Passed>,
 }
 
 impl PrecheckChainApi {
-    /// Wrap `inner`.
-    pub fn new(inner: Inner, client: Arc<FullClient>, precheck: Precheck) -> Self {
+    /// Wrap `inner`. `passed_capacity` is the number of extrinsics remembered after they passed
+    /// the pre-check: the limit of the pool's ready set.
+    pub fn new(
+        inner: Inner,
+        client: Arc<FullClient>,
+        precheck: Precheck,
+        passed_capacity: usize,
+    ) -> Self {
         Self {
             inner,
             client,
             precheck,
+            runtime: Mutex::new(None),
             code: Mutex::new(None),
-            passed: Mutex::new(Passed::new(PASSED_CAPACITY)),
+            passed: Mutex::new(Passed::new(passed_capacity)),
         }
     }
 
@@ -160,25 +175,29 @@ impl PrecheckChainApi {
         // bounds the nesting walked by `VerifierPrecheckApi::extract`.
         let valid = validity?;
         let start = Instant::now();
-        let code_hash = match self.code_hash(at) {
-            Ok(code_hash) => code_hash,
+        let runtime = match self.runtime(at) {
+            Ok(runtime) => runtime,
             Err(e) => {
-                log::warn!(target: LOG_TARGET, "cannot read the runtime code hash: {e}");
+                log::warn!(target: LOG_TARGET, "cannot inspect the runtime at {at:?}: {e}");
                 return Ok(valid);
             }
         };
+        // Runtimes before the upgrade.
+        if !runtime.precheck {
+            return Ok(valid);
+        }
         let hash = self.inner.hash_and_length(uxt).0;
-        let key = (hash, code_hash);
+        let key = (hash, runtime.code_hash);
         // The pool revalidates its extrinsics in bursts: don't let them fill the queue with
         // work whose result is already known.
-        if self.passed().settled(&key) {
+        if self.passed.lock().settled(&key) {
             log::debug!(
                 target: LOG_TARGET,
                 "precheck-stat kind=settled tx={hash:?} at={at:?} source={source:?} path={path}",
             );
             return Ok(valid);
         }
-        let job = match self.prepare(at, code_hash, uxt) {
+        let job = match self.prepare(&runtime, uxt) {
             Ok(Some(job)) => job,
             Ok(None) => return Ok(valid),
             Err(e) => {
@@ -197,103 +216,12 @@ impl PrecheckChainApi {
             prepared.as_micros(),
             start.elapsed().as_micros(),
         );
-        let passed = self.passed().record(key, stateless, &outcome);
-        self.apply(Ok(valid), hash, outcome, passed)
-    }
-
-    fn passed(&self) -> std::sync::MutexGuard<'_, Passed> {
-        self.passed.lock().expect("poisoned only on panic; qed")
-    }
-
-    /// Build the pre-check job for `uxt` at `at`, where the runtime code has hash `code_hash`.
-    /// `None` if there's nothing to check. Fails if the work of `uxt` cannot be collected.
-    fn prepare(
-        &self,
-        at: Hash,
-        code_hash: Hash,
-        uxt: &Extrinsic,
-    ) -> Result<Option<Job>, ExtractError> {
-        let api = self.client.runtime_api();
-        match api.api_version::<dyn VerifierPrecheckApi<Block>>(at) {
-            Ok(Some(v)) if v >= 1 => {}
-            // Runtimes before the upgrade.
-            Ok(_) => return Ok(None),
-            Err(e) => {
-                log::warn!(target: LOG_TARGET, "cannot get the runtime api version: {e}");
-                return Ok(None);
-            }
-        }
-        let inputs = match api.extract(at, uxt.clone()) {
-            Ok(Ok(inputs)) if inputs.is_empty() => return Ok(None),
-            Ok(Ok(inputs)) => inputs,
-            Ok(Err(e)) => return Err(e),
-            Err(e) => {
-                log::warn!(target: LOG_TARGET, "cannot extract the proofs: {e}");
-                return Ok(None);
-            }
-        };
-        Ok(match self.runtime_code(at, code_hash) {
-            Ok((code, heap_pages)) => Some(Job {
-                code_hash: code_hash.as_ref().to_vec(),
-                code,
-                heap_pages,
-                inputs: Arc::new(inputs),
-            }),
-            Err(e) => {
-                log::warn!(target: LOG_TARGET, "cannot read the runtime code: {e}");
-                None
-            }
-        })
-    }
-
-    /// The hash of the runtime code at `at`.
-    fn code_hash(&self, at: Hash) -> Result<Hash, sp_blockchain::Error> {
-        self.client
-            .storage_hash(at, &StorageKey(well_known_keys::CODE.to_vec()))?
-            .ok_or_else(|| sp_blockchain::Error::Backend("no runtime code".into()))
-    }
-
-    /// The runtime code at `at`, whose hash is `code_hash`, and its heap pages.
-    fn runtime_code(
-        &self,
-        at: Hash,
-        code_hash: Hash,
-    ) -> Result<(Arc<Vec<u8>>, Option<u64>), sp_blockchain::Error> {
-        let heap_pages = self
-            .client
-            .storage(at, &StorageKey(well_known_keys::HEAP_PAGES.to_vec()))?
-            .and_then(|d| u64::decode(&mut d.0.as_slice()).ok());
-        let mut cache = self.code.lock().expect("poisoned only on panic; qed");
-        let code = match cache.as_ref() {
-            Some((hash, code)) if *hash == code_hash => code.clone(),
-            _ => {
-                let code = Arc::new(
-                    self.client
-                        .storage(at, &StorageKey(well_known_keys::CODE.to_vec()))?
-                        .ok_or_else(|| sp_blockchain::Error::Backend("no runtime code".into()))?
-                        .0,
-                );
-                *cache = Some((code_hash, code.clone()));
-                code
-            }
-        };
-        Ok((code, heap_pages))
-    }
-
-    /// Combine the stock validity with the pre-check outcome of the extrinsic `hash`. `passed`
-    /// tells if the extrinsic is known to have passed the pre-check.
-    fn apply(
-        &self,
-        validity: TransactionValidity,
-        hash: Hash,
-        outcome: Outcome,
-        passed: bool,
-    ) -> TransactionValidity {
+        let passed = self.passed.lock().record(key, stateless, &outcome);
         if let Outcome::Unavailable(e) = &outcome {
             log::warn!(target: LOG_TARGET, "pre-check unavailable: {e}");
         }
         let Some(error) = rejection(&outcome, passed) else {
-            return validity;
+            return Ok(valid);
         };
         if outcome == Outcome::Busy {
             // Debug only: under a flood there's one per extrinsic.
@@ -303,6 +231,76 @@ impl PrecheckChainApi {
         }
         Err(error)
     }
+
+    /// Build the pre-check job for `uxt` to run with `runtime`. `None` if there's nothing to
+    /// check. Fails if the work of `uxt` cannot be collected.
+    fn prepare(&self, runtime: &RuntimeInfo, uxt: &Extrinsic) -> Result<Option<Job>, ExtractError> {
+        let api = self.client.runtime_api();
+        let inputs = match api.extract(runtime.at, uxt.clone()) {
+            Ok(Ok(inputs)) if inputs.is_empty() => return Ok(None),
+            Ok(Ok(inputs)) => inputs,
+            Ok(Err(e)) => return Err(e),
+            Err(e) => {
+                log::warn!(target: LOG_TARGET, "cannot extract the proofs: {e}");
+                return Ok(None);
+            }
+        };
+        Ok(match self.code(runtime) {
+            Ok(code) => Some(Job {
+                code_hash: runtime.code_hash.as_ref().to_vec(),
+                code,
+                heap_pages: runtime.heap_pages,
+                inputs: Arc::new(inputs),
+            }),
+            Err(e) => {
+                log::warn!(target: LOG_TARGET, "cannot read the runtime code: {e}");
+                None
+            }
+        })
+    }
+
+    /// The runtime of the block `at`.
+    fn runtime(&self, at: Hash) -> Result<RuntimeInfo, sp_blockchain::Error> {
+        if let Some(runtime) = self.runtime.lock().filter(|runtime| runtime.at == at) {
+            return Ok(runtime);
+        }
+        let state = self.client.state_at(at)?;
+        let code = BackendRuntimeCode::new(&state);
+        let code = code.runtime_code().map_err(backend_error)?;
+        let api = self.client.runtime_api();
+        let runtime = RuntimeInfo {
+            at,
+            code_hash: Hash::decode(&mut code.hash.as_slice()).map_err(backend_error)?,
+            heap_pages: code.heap_pages,
+            precheck: api
+                .api_version::<dyn VerifierPrecheckApi<Block>>(at)?
+                .is_some_and(|v| v >= 1),
+        };
+        *self.runtime.lock() = Some(runtime);
+        Ok(runtime)
+    }
+
+    /// The code of `runtime`.
+    fn code(&self, runtime: &RuntimeInfo) -> Result<Arc<Vec<u8>>, sp_blockchain::Error> {
+        let mut cache = self.code.lock();
+        if let Some((_, code)) = cache
+            .as_ref()
+            .filter(|(hash, _)| *hash == runtime.code_hash)
+        {
+            return Ok(code.clone());
+        }
+        let state = self.client.state_at(runtime.at)?;
+        let code = BackendRuntimeCode::new(&state)
+            .fetch_runtime_code()
+            .map(|code| Arc::new(code.into_owned()))
+            .ok_or_else(|| backend_error("no runtime code"))?;
+        *cache = Some((runtime.code_hash, code.clone()));
+        Ok(code)
+    }
+}
+
+fn backend_error(e: impl ToString) -> sp_blockchain::Error {
+    sp_blockchain::Error::Backend(e.to_string())
 }
 
 /// The error that rejects an extrinsic after the pre-check `outcome`, if any. `passed` tells if

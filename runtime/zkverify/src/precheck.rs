@@ -35,12 +35,14 @@ pub fn extract(call: &RuntimeCall) -> Result<Vec<PrecheckInput>, ExtractError> {
     Ok(collector.jobs.into_iter().map(|(input, _)| input).collect())
 }
 
-/// Call `$m!` with the verifier pallets that support the pre-check.
+/// Call `$m!` with the given arguments, in square brackets, followed by the verifier pallets
+/// that support the pre-check.
 ///
 /// `tests::precheck::every_verifier_pallet_is_prechecked` checks that it lists all of them.
 macro_rules! for_each_verifier {
-    ($m:ident) => {
+    ($m:ident $(, $($args:tt)+)?) => {
         $m!(
+            [$($($args)+)?]
             SettlementGroth16Pallet,
             SettlementRisc0Pallet,
             SettlementUltraplonkPallet,
@@ -54,18 +56,20 @@ macro_rules! for_each_verifier {
     };
 }
 
+/// Return the result of `$method($arg)` of the verifier pallet with index `$verifier`, if any.
+macro_rules! return_by_index {
+    ([$verifier:expr, $method:ident, $arg:expr] $($pallet:ident),+ $(,)?) => {
+        $(
+            if $verifier == index::<$pallet>() {
+                return $pallet::$method($arg);
+            }
+        )+
+    };
+}
+
 /// Run a job collected by [`extract`].
 pub fn verify(input: &PrecheckInput) -> Result<(), PrecheckError> {
-    macro_rules! dispatch {
-        ($($pallet:ident),+ $(,)?) => {
-            $(
-                if input.verifier == index::<$pallet>() {
-                    return $pallet::precheck_run(input);
-                }
-            )+
-        };
-    }
-    for_each_verifier!(dispatch);
+    for_each_verifier!(return_by_index, input.verifier, precheck_run, input);
     Err(PrecheckError::UnknownVerifier)
 }
 
@@ -77,7 +81,7 @@ pub(crate) fn index<P: PalletInfoAccess>() -> u8 {
 #[cfg(test)]
 pub(crate) fn verifier_names() -> Vec<&'static str> {
     macro_rules! names {
-        ($($pallet:ident),+ $(,)?) => {
+        ([] $($pallet:ident),+ $(,)?) => {
             Vec::from([$(<$pallet as PalletInfoAccess>::name()),+])
         };
     }
@@ -86,16 +90,7 @@ pub(crate) fn verifier_names() -> Vec<&'static str> {
 
 /// The hash that identifies the SCALE encoded `vk` in the verifier pallet with index `verifier`.
 fn vk_hash(verifier: u8, vk: &[u8]) -> Option<H256> {
-    macro_rules! hash {
-        ($($pallet:ident),+ $(,)?) => {
-            $(
-                if verifier == index::<$pallet>() {
-                    return $pallet::precheck_vk_hash(vk);
-                }
-            )+
-        };
-    }
-    for_each_verifier!(hash);
+    for_each_verifier!(return_by_index, verifier, precheck_vk_hash, vk);
     None
 }
 
@@ -159,7 +154,7 @@ impl Collector {
         call: &RuntimeCall,
     ) -> Result<Option<PrecheckInput>, ExtractError> {
         macro_rules! extract {
-            ($($pallet:ident),+ $(,)?) => {
+            ([] $($pallet:ident),+ $(,)?) => {
                 $(
                     if let RuntimeCall::$pallet(c) = call {
                         let verifier = index::<$pallet>();
