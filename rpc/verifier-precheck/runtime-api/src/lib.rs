@@ -19,8 +19,8 @@
 //! - [`VerifierPrecheckApi::extract`] runs in the node against the chain state and collects the
 //!   [`PrecheckWork`] of an extrinsic, which carries the keys and the storage entries once.
 //! - [`VerifierPrecheckApi::verify`] runs in a separate worker process, without any chain state
-//!   but the one carried by the input: each job of the work is run as a self-contained
-//!   [`PrecheckInput`], built by [`PrecheckWork::input`].
+//!   but the storage entries of the work: each job is run as a [`PrecheckInput`], built by
+//!   [`PrecheckWork::input`], on a state made of [`PrecheckWork::state`] only.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -63,8 +63,9 @@ sp_api::decl_runtime_apis! {
         /// nested calls relies on `frame_support::MAX_EXTRINSIC_DEPTH` being already enforced.
         fn extract(xt: Block::Extrinsic) -> Result<PrecheckWork, ExtractError>;
 
-        /// Run a job of the work returned by `extract`, built by [`PrecheckWork::input`]. It
-        /// must not depend on any state but `input.state`.
+        /// Run a job of the work returned by `extract`, built by [`PrecheckWork::input`]. The
+        /// caller runs it on a state made of [`PrecheckWork::state`] only: it must not depend
+        /// on anything else.
         fn verify(input: PrecheckInput) -> Result<(), PrecheckError>;
     }
 }

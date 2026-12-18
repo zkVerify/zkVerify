@@ -23,7 +23,8 @@
 //! The extracted [`PrecheckWork`] carries the data that more jobs can share, the verification
 //! keys and the storage entries, only once: its size can't grow faster than the length of the
 //! extrinsic, plus the distinct registered keys that the extrinsic references. Each job is run
-//! as a self-contained [`PrecheckInput`], built by [`PrecheckWork::input`].
+//! as a [`PrecheckInput`], built by [`PrecheckWork::input`], against the storage entries of
+//! [`PrecheckWork::state`].
 
 use alloc::vec::Vec;
 use codec::{Decode, DecodeAll, Encode};
@@ -97,8 +98,8 @@ pub struct PrecheckWork {
 }
 
 impl PrecheckWork {
-    /// The self-contained input to run `job` with, carrying the whole state. `None` if its key
-    /// is not in [`Self::vks`].
+    /// The input to run `job` with, carrying its key. `None` if the key is not in
+    /// [`Self::vks`].
     pub fn input(&self, job: &PrecheckJob) -> Option<PrecheckInput> {
         Some(PrecheckInput {
             verifier: job.verifier,
@@ -106,13 +107,12 @@ impl PrecheckWork {
             vk: self.vks.get(usize::try_from(job.vk).ok()?)?.clone(),
             proof: job.proof.clone(),
             pubs: job.pubs.clone(),
-            state: self.state.clone(),
         })
     }
 }
 
-/// A self-contained verification job: it carries everything needed to run it without access to
-/// the chain state.
+/// A verification job with its key: it runs without access to the chain state, but for the
+/// storage entries of [`PrecheckWork::state`], which whoever runs it provides as its state.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
 pub struct PrecheckInput {
     /// The index of the verifier pallet in the runtime.
@@ -125,8 +125,6 @@ pub struct PrecheckInput {
     pub proof: Vec<u8>,
     /// The SCALE encoded public inputs (empty for [`PrecheckOp::RegisterVk`]).
     pub pubs: Vec<u8>,
-    /// The raw storage entries read by the verifier, if any.
-    pub state: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Why the verification work of an extrinsic cannot be collected.
@@ -144,7 +142,8 @@ pub enum ExtractError {
     },
 }
 
-/// Why a pre-check job failed. Every variant means that the extrinsic would fail at dispatch too.
+/// Why a pre-check job failed. Every variant means that the call carrying the job would fail at
+/// dispatch too.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, TypeInfo)]
 pub enum PrecheckError {
     /// No verifier pallet with the given index.
