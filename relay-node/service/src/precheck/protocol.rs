@@ -36,7 +36,7 @@ pub(super) enum Request {
         default_heap_pages: Option<u64>,
         cache_path: Option<String>,
     },
-    /// Run all the jobs, stopping at the first failure.
+    /// Run all the jobs, also those after a failing one, stopping at the first trap.
     Verify(Arc<PrecheckWork>),
 }
 
@@ -50,7 +50,7 @@ pub(super) enum Response {
 pub(super) enum Verdict {
     /// Every job succeeded.
     Valid,
-    /// A job failed: the extrinsic would fail at dispatch.
+    /// Every job ran, and some failed: the first failure.
     Invalid(String),
     /// A job trapped: the extrinsic cannot be applied.
     Trapped(String),

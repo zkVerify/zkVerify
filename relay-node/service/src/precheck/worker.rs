@@ -83,34 +83,52 @@ impl Loaded {
             children_default: Default::default(),
         };
         self.with_runtime_code(|runtime_code| {
-            for job in &work.jobs {
-                // Each job runs alone, with its own copy of the key and of the state: the work
-                // carries them once, so the copies never pile up in the runtime heap.
-                let Some(input) = work.input(job) else {
-                    return Verdict::Trapped(format!("no key with index {}", job.vk));
-                };
-                let data = input.encode();
+            run_jobs(work, |data| {
+                // Each job runs alone, with its own copy of the state: the work carries it once,
+                // so the copies never pile up in the runtime heap.
                 let mut ext = BasicExternalities::new(storage.clone());
                 let (res, _) = self.executor.call(
                     &mut ext,
                     runtime_code,
                     VERIFY_METHOD,
-                    &data,
+                    data,
                     CallContext::Offchain,
                 );
-                let res = match res {
-                    Ok(res) => res,
-                    Err(e) => return Verdict::Trapped(e.to_string()),
-                };
-                match Result::<(), PrecheckError>::decode(&mut res.as_slice()) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Verdict::Invalid(format!("{e:?}")),
-                    Err(e) => return Verdict::Trapped(format!("cannot decode the result: {e}")),
-                }
-            }
-            Verdict::Valid
+                res.map_err(|e| e.to_string())
+            })
         })
     }
+}
+
+/// Run the jobs of `work` in order, each one with `call`, which gets the encoded input and
+/// returns the encoded result of `VERIFY_METHOD`.
+///
+/// A failing job doesn't stop the others: some wrappers keep dispatching after a failure
+/// (`force_batch`, the `fallback` of `if_else`), so every job must run within the time limit.
+/// Otherwise a proof that fails quickly would let the slow ones after it skip the pre-check.
+fn run_jobs(
+    work: &PrecheckWork,
+    mut call: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+) -> Verdict {
+    let mut failure = None;
+    for job in &work.jobs {
+        // Each job gets its own copy of the key: the work carries it once, so the copies never
+        // pile up in the runtime heap.
+        let Some(input) = work.input(job) else {
+            return Verdict::Trapped(format!("no key with index {}", job.vk));
+        };
+        let res = match call(&input.encode()) {
+            Ok(res) => res,
+            Err(e) => return Verdict::Trapped(e),
+        };
+        match Result::<(), PrecheckError>::decode(&mut res.as_slice()) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if failure.is_none() => failure = Some(format!("{e:?}")),
+            Ok(Err(_)) => {}
+            Err(e) => return Verdict::Trapped(format!("cannot decode the result: {e}")),
+        }
+    }
+    failure.map_or(Verdict::Valid, Verdict::Invalid)
 }
 
 /// Serve the supervisor's requests on stdin/stdout until stdin is closed.
@@ -141,4 +159,98 @@ pub fn run_worker() -> Result<(), String> {
         write_frame(&mut stdout, &response).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verifier_precheck_runtime_api::{PrecheckInput, PrecheckJob, PrecheckOp};
+
+    /// Jobs whose proof is the job number.
+    fn work(jobs: u8) -> PrecheckWork {
+        PrecheckWork {
+            vks: vec![vec![]],
+            state: vec![],
+            jobs: (0..jobs)
+                .map(|n| PrecheckJob {
+                    verifier: 1,
+                    op: PrecheckOp::SubmitProof { validate_vk: false },
+                    vk: 0,
+                    proof: vec![n],
+                    pubs: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    /// Run `work`, answering each job with `answer` of its number, and return the verdict and
+    /// the numbers of the jobs that ran.
+    fn run(
+        work: &PrecheckWork,
+        answer: impl Fn(u8) -> Result<Vec<u8>, String>,
+    ) -> (Verdict, Vec<u8>) {
+        let mut ran = Vec::new();
+        let verdict = run_jobs(work, |data| {
+            let input = PrecheckInput::decode(&mut &data[..]).expect("an encoded input");
+            let n = input.proof[0];
+            ran.push(n);
+            answer(n)
+        });
+        (verdict, ran)
+    }
+
+    fn ok() -> Result<Vec<u8>, String> {
+        Ok(Result::<(), PrecheckError>::Ok(()).encode())
+    }
+
+    fn rejected() -> Result<Vec<u8>, String> {
+        Ok(Result::<(), PrecheckError>::Err(PrecheckError::Rejected).encode())
+    }
+
+    #[test]
+    fn be_valid_when_every_job_succeeds() {
+        assert_eq!(run(&work(3), |_| ok()), (Verdict::Valid, vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn run_the_jobs_after_a_failing_one() {
+        // `force_batch` and `if_else` dispatch the calls after a failing one: they must be
+        // pre-checked too, so a fast failure can't let slow proofs skip the time limit.
+        let (verdict, ran) = run(&work(3), |n| if n == 0 { rejected() } else { ok() });
+        assert_eq!(verdict, Verdict::Invalid("Rejected".into()));
+        assert_eq!(ran, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn report_the_first_failure() {
+        let (verdict, ran) = run(&work(2), |n| {
+            if n == 0 {
+                rejected()
+            } else {
+                Ok(Result::<(), PrecheckError>::Err(PrecheckError::Decode).encode())
+            }
+        });
+        assert_eq!(verdict, Verdict::Invalid("Rejected".into()));
+        assert_eq!(ran, vec![0, 1]);
+    }
+
+    #[test]
+    fn trap_after_a_failing_job() {
+        let (verdict, ran) = run(&work(3), |n| match n {
+            0 => rejected(),
+            1 => Err("trap".into()),
+            _ => ok(),
+        });
+        assert_eq!(verdict, Verdict::Trapped("trap".into()));
+        assert_eq!(ran, vec![0, 1]);
+    }
+
+    #[test]
+    fn trap_on_a_missing_key() {
+        let mut work = work(2);
+        work.jobs[1].vk = 1;
+        let (verdict, ran) = run(&work, |_| rejected());
+        assert_eq!(verdict, Verdict::Trapped("no key with index 1".into()));
+        assert_eq!(ran, vec![0]);
+    }
 }
