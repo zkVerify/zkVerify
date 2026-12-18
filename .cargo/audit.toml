@@ -9,6 +9,11 @@ ignore = [
     # (ark-relations unconditionally enables tracing-subscriber 0.2.x with its std feature).
     # https://rustsec.org/advisories/RUSTSEC-2025-0055
     # This is an upstream arkworks issue; no patched version of ark-relations avoids it.
+    # Also tracing-subscriber v0.3.19 via sc-tracing/sp-tracing: kept on purpose, because
+    # v0.3.20+ escapes the ANSI colour codes that Substrate puts in log messages
+    # (https://github.com/tokio-rs/tracing/issues/3369). sc-tracing builds its field writer
+    # with `format::Writer::new`, which always sanitizes, so the opt-out added in v0.3.23
+    # can't be used. Don't `cargo update` it past v0.3.19 until sc-tracing handles this.
     "RUSTSEC-2025-0118", # wasmtime v35.0.0 — shared memory thread safety issue.
     # https://rustsec.org/advisories/RUSTSEC-2025-0118 ->
     # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hc7m-r6v8-hg9q
