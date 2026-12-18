@@ -53,7 +53,7 @@ pub struct Job {
 pub enum Outcome {
     /// Every job succeeded.
     Valid,
-    /// A job failed quickly: the extrinsic would fail at dispatch.
+    /// Every job ran within the time limit, and some failed: the first failure.
     Invalid(String),
     /// A job trapped.
     Trapped(String),
