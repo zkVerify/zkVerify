@@ -865,31 +865,32 @@ mod precheck_should {
     }
 
     #[rstest]
-    fn extract_submit_proof_with_inline_vk(mut test_ext: sp_io::TestExternalities) {
-        test_ext.execute_with(|| {
-            assert_eq!(
-                extract(&submit(VkOrHash::from_vk(42), 3, 4)),
-                Some(PrecheckCall::SubmitProof {
-                    vk: PrecheckVk::Inline(42_u64.encode()),
-                    proof: 3_u64.encode(),
-                    pubs: 4_u64.encode(),
-                })
-            );
-        });
-    }
-
-    #[rstest]
-    fn extract_submit_proof_by_hash(mut test_ext: sp_io::TestExternalities) {
-        test_ext.execute_with(|| {
-            assert_eq!(
-                extract(&submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 4)),
-                Some(PrecheckCall::SubmitProof {
-                    vk: PrecheckVk::Hash(REGISTERED_VK_HASH),
-                    proof: 3_u64.encode(),
-                    pubs: 4_u64.encode(),
-                })
-            );
-        });
+    #[case::submit_proof_with_inline_vk(
+        submit(VkOrHash::from_vk(42), 3, 4),
+        PrecheckCall::SubmitProof {
+            vk: PrecheckVk::Inline(42_u64.encode()),
+            proof: 3_u64.encode(),
+            pubs: 4_u64.encode(),
+        }
+    )]
+    #[case::submit_proof_by_hash(
+        submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 4),
+        PrecheckCall::SubmitProof {
+            vk: PrecheckVk::Hash(REGISTERED_VK_HASH),
+            proof: 3_u64.encode(),
+            pubs: 4_u64.encode(),
+        }
+    )]
+    #[case::register_vk(
+        Call::register_vk { vk: Box::new(42) },
+        PrecheckCall::RegisterVk { vk: 42_u64.encode() }
+    )]
+    fn extract_the_verifier_work(
+        mut test_ext: sp_io::TestExternalities,
+        #[case] call: Call,
+        #[case] expected: PrecheckCall,
+    ) {
+        test_ext.execute_with(|| assert_eq!(extract(&call), Some(expected)));
     }
 
     #[rstest]
@@ -910,18 +911,6 @@ mod precheck_should {
             Some(REGISTERED_VK_HASH)
         );
         assert_eq!(FakeVerifierPallet::precheck_vk_hash(&[1, 2, 3]), None);
-    }
-
-    #[rstest]
-    fn extract_register_vk(mut test_ext: sp_io::TestExternalities) {
-        test_ext.execute_with(|| {
-            assert_eq!(
-                extract(&Call::register_vk { vk: Box::new(42) }),
-                Some(PrecheckCall::RegisterVk {
-                    vk: 42_u64.encode()
-                })
-            );
-        });
     }
 
     #[rstest]

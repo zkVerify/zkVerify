@@ -203,8 +203,12 @@ mod tests {
         Ok(Result::<(), PrecheckError>::Ok(()).encode())
     }
 
+    fn failed(e: PrecheckError) -> Result<Vec<u8>, String> {
+        Ok(Result::<(), PrecheckError>::Err(e).encode())
+    }
+
     fn rejected() -> Result<Vec<u8>, String> {
-        Ok(Result::<(), PrecheckError>::Err(PrecheckError::Rejected).encode())
+        failed(PrecheckError::Rejected)
     }
 
     #[test]
@@ -213,25 +217,16 @@ mod tests {
     }
 
     #[test]
-    fn run_the_jobs_after_a_failing_one() {
+    fn run_the_jobs_after_a_failing_one_and_report_the_first_failure() {
         // `force_batch` and `if_else` dispatch the calls after a failing one: they must be
         // pre-checked too, so a fast failure can't let slow proofs skip the time limit.
-        let (verdict, ran) = run(&work(3), |n| if n == 0 { rejected() } else { ok() });
-        assert_eq!(verdict, Verdict::Invalid("Rejected".into()));
-        assert_eq!(ran, vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn report_the_first_failure() {
-        let (verdict, ran) = run(&work(2), |n| {
-            if n == 0 {
-                rejected()
-            } else {
-                Ok(Result::<(), PrecheckError>::Err(PrecheckError::Decode).encode())
-            }
+        let (verdict, ran) = run(&work(3), |n| match n {
+            0 => rejected(),
+            1 => failed(PrecheckError::Decode),
+            _ => ok(),
         });
         assert_eq!(verdict, Verdict::Invalid("Rejected".into()));
-        assert_eq!(ran, vec![0, 1]);
+        assert_eq!(ran, vec![0, 1, 2]);
     }
 
     #[test]
