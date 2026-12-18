@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::cli::{Cli, Subcommand, NODE_VERSION};
+use crate::cli::{Cli, RunCmd, Subcommand, NODE_VERSION};
 use frame_benchmarking_cli::{BenchmarkCmd, ExtrinsicFactory};
 use futures::future::TryFutureExt;
 use native::HLNativeHostFunctions;
@@ -94,6 +94,48 @@ fn set_default_ss58_version(spec: &dyn service::ChainSpec) {
     sp_core::crypto::set_default_ss58_version(spec.identify_chain().ss58_format());
 }
 
+fn proof_precheck_params(
+    run: &RunCmd,
+    config: &sc_service::Configuration,
+) -> Result<Option<service::precheck::ProofPrecheckParams>> {
+    if !run.proof_precheck.enabled(config.role.is_authority()) {
+        return Ok(None);
+    }
+    let pool = &run.base.pool_config;
+    if !matches!(pool.pool_type, sc_cli::TransactionPoolType::ForkAware) {
+        log::warn!("The proof pre-check needs the fork-aware transaction pool: disabled");
+        return Ok(None);
+    }
+    let precheck = service::precheck::PrecheckConfig::with_current_exe(
+        std::time::Duration::from_millis(run.proof_precheck_timeout_ms),
+        run.proof_precheck_workers,
+        Some(config.data_path.join("precheck-cache")),
+        config.executor.default_heap_pages,
+    )?;
+    Ok(Some(service::precheck::ProofPrecheckParams {
+        config: precheck,
+        pool_options: service::precheck::pool_options(
+            pool.pool_limit,
+            pool.pool_kbytes.saturating_mul(1024),
+            pool.tx_ban_seconds,
+            run.base.shared_params.is_dev(),
+        ),
+    }))
+}
+
+fn import_deadline_params(
+    run: &RunCmd,
+    config: &sc_service::Configuration,
+) -> Option<service::import_deadline::ImportDeadlineConfig> {
+    run.block_import_deadline
+        .enabled(config.role.is_authority())
+        .then(|| service::import_deadline::ImportDeadlineConfig {
+            timeout: std::time::Duration::from_millis(run.block_import_timeout_ms),
+            retry_timeout: std::time::Duration::from_millis(run.block_import_retry_timeout_ms),
+            defer_lead: run.block_import_defer_lead,
+        })
+}
+
 fn run_node_inner<F>(
     cli: Cli,
     overseer_gen: impl service::OverseerGen,
@@ -126,6 +168,8 @@ where
             }))
             .flatten();
 
+        let proof_precheck = proof_precheck_params(&cli.run, &config)?;
+        let import_deadline = import_deadline_params(&cli.run, &config);
         let database_source = config.database.clone();
         let task_manager = service::build_full(
             config,
@@ -149,6 +193,8 @@ where
                 keep_finalized_for: None,
                 invulnerable_ah_collators: std::collections::HashSet::new(),
                 collator_protocol_hold_off: None,
+                proof_precheck,
+                import_deadline,
             },
         )
         .map(|full| full.task_manager)?;
@@ -392,6 +438,7 @@ pub fn run() -> Result<()> {
             let runner = cli.create_runner(cmd)?;
             Ok(runner.sync_run(|config| cmd.run::<service::Block>(&config))?)
         }
+        Some(Subcommand::PrecheckWorker) => Ok(service::precheck::run_worker()?),
     }?;
 
     #[cfg(feature = "pyroscope")]

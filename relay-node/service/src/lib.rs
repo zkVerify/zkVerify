@@ -29,7 +29,11 @@ pub mod rpc;
 #[cfg(feature = "full-node")]
 pub mod builder;
 #[cfg(feature = "full-node")]
+pub mod import_deadline;
+#[cfg(feature = "full-node")]
 pub mod overseer;
+#[cfg(feature = "full-node")]
+pub mod precheck;
 #[cfg(feature = "full-node")]
 pub mod workers;
 
@@ -104,6 +108,18 @@ pub type FullWasmExecutor = WasmExecutor<(
     native::HLNativeHostFunctions,
     frame_benchmarking::benchmarking::HostFunctions,
 )>;
+
+/// The heap allocation strategy of the executor, given the heap pages configured for the node.
+#[cfg(feature = "full-node")]
+pub(crate) fn heap_alloc_strategy(
+    default_heap_pages: Option<u64>,
+) -> sc_executor::HeapAllocStrategy {
+    use sc_executor::{HeapAllocStrategy, DEFAULT_HEAP_ALLOC_STRATEGY};
+
+    default_heap_pages.map_or(DEFAULT_HEAP_ALLOC_STRATEGY, |h| HeapAllocStrategy::Static {
+        extra_pages: h.try_into().unwrap_or(u32::MAX),
+    })
+}
 
 #[cfg(feature = "full-node")]
 pub type FullClient = sc_service::TFullClient<Block, RuntimeApi, FullWasmExecutor>;
@@ -365,7 +381,13 @@ macro_rules! chain_ops {
             import_queue,
             task_manager,
             ..
-        } = new_partial::<LongestChain<_, Block>>(&mut config, basics, chain_selection)?;
+        } = new_partial::<LongestChain<_, Block>>(
+            &mut config,
+            None,
+            None,
+            basics,
+            chain_selection,
+        )?;
         Ok((client, backend, import_queue, task_manager))
     }};
 }
