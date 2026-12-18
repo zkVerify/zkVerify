@@ -858,7 +858,6 @@ mod precheck_should {
                 vk,
                 proof,
                 pubs,
-                state: vec![],
             },
             other => panic!("not a submit_proof with an inline vk: {other:?}"),
         }
@@ -963,7 +962,6 @@ mod precheck_should {
             vk: vk.encode(),
             proof: vec![],
             pubs: vec![],
-            state: vec![],
         };
         assert_eq!(FakeVerifierPallet::precheck_run(&input(42)), Ok(()));
         assert_eq!(
@@ -980,7 +978,6 @@ mod precheck_should {
             vk: 42_u64.encode(),
             proof: vec![1, 2, 3],
             pubs: 3_u64.encode(),
-            state: vec![],
         };
         assert_eq!(
             FakeVerifierPallet::precheck_run(&input),

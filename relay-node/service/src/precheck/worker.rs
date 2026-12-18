@@ -14,7 +14,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! The worker process: it runs `VerifierPrecheckApi::verify` on the on-chain runtime code,
-//! without any chain state but the one carried by the jobs. It's killed by the supervisor when
+//! without any chain state but the one carried by the work. It's killed by the supervisor when
 //! it takes too long.
 
 use super::protocol::{read_frame, write_frame, Request, Response, Verdict};

@@ -308,40 +308,36 @@ fn not_grow_the_work_faster_than_the_extrinsic() {
 #[test]
 fn ship_the_tee_state() {
     let mut ext = test();
-    let input = ext.execute_with(|| {
+    let work = ext.execute_with(|| {
         pallet_timestamp::Now::<Runtime>::put(TEE_NOW);
         pallet_crl::Revoked::<Runtime>::insert(tee_ca(), BoundedVec::default());
 
-        let inputs = extract(&tee_submit());
-        assert_eq!(inputs.len(), 1);
-        let state = &inputs[0].state;
-        assert!(state.contains(&(
+        let work = try_extract(&tee_submit()).expect("inline vk");
+        assert_eq!(work.jobs.len(), 1);
+        assert!(work.state.contains(&(
             pallet_timestamp::Now::<Runtime>::hashed_key().to_vec(),
             TEE_NOW.encode()
         )));
-        assert!(state.contains(&(
+        assert!(work.state.contains(&(
             pallet_crl::Revoked::<Runtime>::hashed_key_for(tee_ca()),
             pallet_crl::Revoked::<Runtime>::get(tee_ca())
                 .unwrap()
                 .encode()
         )));
-        inputs[0].clone()
+        work
     });
 
     // The job runs against the shipped state only, as in the sandbox.
-    let run_sandboxed = |input: &PrecheckInput| {
+    let input = inputs(&work).remove(0);
+    let run_sandboxed = |state: &[(Vec<u8>, Vec<u8>)]| {
         sp_io::TestExternalities::new(sp_runtime::Storage {
-            top: input.state.iter().cloned().collect(),
+            top: state.iter().cloned().collect(),
             children_default: Default::default(),
         })
-        .execute_with(|| verify(input))
+        .execute_with(|| verify(&input))
     };
-    assert_eq!(run_sandboxed(&input), Ok(()));
-    let without_state = PrecheckInput {
-        state: vec![],
-        ..input
-    };
-    assert_eq!(run_sandboxed(&without_state), Err(PrecheckError::Rejected));
+    assert_eq!(run_sandboxed(&work.state), Ok(()));
+    assert_eq!(run_sandboxed(&[]), Err(PrecheckError::Rejected));
 }
 
 #[test]
