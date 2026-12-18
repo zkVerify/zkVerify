@@ -88,6 +88,12 @@ where
     /// check as the first block of the following batches. Once the retry is imported, the next
     /// block has an unknown parent for the client and the sync restarts from our best block,
     /// downloading again what was dropped.
+    ///
+    /// A retry always reaches `import_block`, which defers the block again or forgets it: the
+    /// client's check and the BABE verification passed once and give the same result, unless
+    /// the database fails or finality abandoned the fork (losing the parent state or the epoch
+    /// data). In that case the retry stays without its block, holding nothing alive, until
+    /// [`Self::prune`] forgets it.
     pub(super) fn check(
         &mut self,
         hash: H,
