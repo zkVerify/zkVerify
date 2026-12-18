@@ -12533,7 +12533,7 @@ dependencies = [
 [[package]]
 name = "risc0-verifier"
 version = "0.12.0"
-source = "git+https://github.com/zkVerify/risc0-verifier.git?branch=lg/v3.1#b683aefe392c2835936f22b1148dbadbf6be6310"
+source = "git+https://github.com/zkVerify/risc0-verifier.git?branch=lg/v3.1-v3.2#d2af4145a602097170a5bb4e56c60bc0500cc91d"
 dependencies = [
  "anyhow",
  "bytemuck",

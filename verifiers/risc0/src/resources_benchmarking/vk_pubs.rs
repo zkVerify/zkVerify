@@ -14,7 +14,7 @@
 // limitations under the License.
 
 pub static VK: sp_core::H256 = sp_core::H256(hex_literal::hex!(
-    "5bfbc39295e3a0c0572640ac729b9223942efc130e1768b1eb142abaa843994a"
+    "d4159abd977c0f1f166404b689ebeef76a1d748fb3ddd8ae0fe35e55966fadfa"
 ));
 
 pub static PUBS_16: &[u8] = &hex_literal::hex!("1f30000000000000");

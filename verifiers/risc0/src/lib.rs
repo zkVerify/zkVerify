@@ -25,7 +25,7 @@ use frame_support::{ensure, fail, pallet_prelude::*, weights::Weight};
 use log::debug;
 use pallet_verifiers::traits::{Verifier, VerifyError};
 use risc0_derive::R0Proof;
-use risc0_verifier::{v3_1, Journal, SegmentInfo, Verifier as _, Vk as Risc0Vk};
+use risc0_verifier::{v3_2, Journal, SegmentInfo, Verifier as _, Vk as Risc0Vk};
 use sp_core::{Get, H256};
 
 pub mod benchmarking;
@@ -94,7 +94,11 @@ pub enum Proof {
     V2_3(Vec<u8>),
     #[unsupported]
     V3_0(Vec<u8>),
+    // V3_1 is disabled: its circuits are affected by the soundness issues fixed in risc0 3.2.0
+    // (GHSA-2hwm-f3w3-mqh4).
+    #[unsupported]
     V3_1(Vec<u8>),
+    V3_2(Vec<u8>),
 }
 
 pub type Pubs = Vec<u8>;
@@ -128,7 +132,7 @@ impl R0Proof {
 
     fn verifier(&self) -> Box<dyn risc0_verifier::Verifier> {
         match self {
-            R0Proof::V3_1(_r0_proof) => v3_1().inject_native_poseidon2_if_needed().boxed(),
+            R0Proof::V3_2(_r0_proof) => v3_2().inject_native_poseidon2_if_needed().boxed(),
         }
     }
 }
@@ -253,6 +257,9 @@ impl<T: Config> Verifier for Risc0<T> {
             ),
             Proof::V3_1(_) => hex_literal::hex!(
                 "f721350ece40fa21d007f21fba7cafd81ee3059d72ef5368d16db921cfbb216f"
+            ),
+            Proof::V3_2(_) => hex_literal::hex!(
+                "1591d45916c13792dd8aa9b0670e6573758ba66f13b5ddfab0f9fcafc792df82"
             ),
         };
         H256(h)

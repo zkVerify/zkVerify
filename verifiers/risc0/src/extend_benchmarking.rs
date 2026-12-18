@@ -42,30 +42,30 @@ mod benchmarks {
         }
     }
 
-    pub static VALID_VK_V3_1: &[u8; 32] =
-        &hex_literal::hex!("5bfbc39295e3a0c0572640ac729b9223942efc130e1768b1eb142abaa843994a");
+    pub static VALID_VK_V3_2: &[u8; 32] =
+        &hex_literal::hex!("d4159abd977c0f1f166404b689ebeef76a1d748fb3ddd8ae0fe35e55966fadfa");
 
-    static PROOF_SUCCINCT_V3_1: &[u8] = include_bytes!("resources/v_3_1_succinct_22.bin");
+    static PROOF_SUCCINCT_V3_2: &[u8] = include_bytes!("resources/v_3_2_succinct_22.bin");
 
     static PUBS_22: [u8; 8] = hex_literal::hex!("27003c0000000000");
 
     static PUBS_16: [u8; 8] = hex_literal::hex!("3f40000000000000");
 
-    static PROOF_POSEIDON2_22_V3_1: &[u8] = include_bytes!("resources/v_3_1_poseidon2_22.bin");
+    static PROOF_POSEIDON2_22_V3_2: &[u8] = include_bytes!("resources/v_3_2_poseidon2_22.bin");
 
-    static PROOF_POSEIDON2_16_V3_1: &[u8] = include_bytes!("resources/v_3_1_poseidon2_16.bin");
+    static PROOF_POSEIDON2_16_V3_2: &[u8] = include_bytes!("resources/v_3_2_poseidon2_16.bin");
 
     #[benchmark]
     fn verify_poseidon2_succinct_not_accelerated() {
-        let vk = (*VALID_VK_V3_1).into();
+        let vk = (*VALID_VK_V3_2).into();
         let journal = risc0_verifier::Journal::new(PUBS_22.to_vec());
 
         #[block]
         {
-            let proof: crate::R0Proof = Proof::V3_1(PROOF_SUCCINCT_V3_1.to_vec())
+            let proof: crate::R0Proof = Proof::V3_2(PROOF_SUCCINCT_V3_2.to_vec())
                 .try_into()
                 .unwrap();
-            risc0_verifier::v3_1()
+            risc0_verifier::v3_2()
                 .verify(vk, proof.take_proof(), journal)
                 .unwrap()
         }
@@ -73,15 +73,15 @@ mod benchmarks {
 
     #[benchmark]
     fn verify_poseidon2_succinct_accelerated() {
-        let vk = (*VALID_VK_V3_1).into();
+        let vk = (*VALID_VK_V3_2).into();
         let journal = risc0_verifier::Journal::new(PUBS_22.to_vec());
 
         #[block]
         {
-            let proof: crate::R0Proof = Proof::V3_1(PROOF_SUCCINCT_V3_1.to_vec())
+            let proof: crate::R0Proof = Proof::V3_2(PROOF_SUCCINCT_V3_2.to_vec())
                 .try_into()
                 .unwrap();
-            risc0_verifier::v3_1()
+            risc0_verifier::v3_2()
                 .inject_native_poseidon2_if_needed()
                 .verify(vk, proof.take_proof(), journal)
                 .unwrap()
@@ -90,15 +90,15 @@ mod benchmarks {
 
     #[benchmark]
     fn verify_poseidon2_16_not_accelerated() {
-        let vk = (*VALID_VK_V3_1).into();
+        let vk = (*VALID_VK_V3_2).into();
         let journal = risc0_verifier::Journal::new(PUBS_16.to_vec());
 
         #[block]
         {
-            let proof: crate::R0Proof = Proof::V3_1(PROOF_POSEIDON2_16_V3_1.to_vec())
+            let proof: crate::R0Proof = Proof::V3_2(PROOF_POSEIDON2_16_V3_2.to_vec())
                 .try_into()
                 .unwrap();
-            risc0_verifier::v3_1()
+            risc0_verifier::v3_2()
                 .verify(vk, proof.take_proof(), journal)
                 .unwrap()
         }
@@ -106,15 +106,15 @@ mod benchmarks {
 
     #[benchmark]
     fn verify_poseidon2_16_accelerated() {
-        let vk = (*VALID_VK_V3_1).into();
+        let vk = (*VALID_VK_V3_2).into();
         let journal = risc0_verifier::Journal::new(PUBS_16.to_vec());
 
         #[block]
         {
-            let proof: crate::R0Proof = Proof::V3_1(PROOF_POSEIDON2_16_V3_1.to_vec())
+            let proof: crate::R0Proof = Proof::V3_2(PROOF_POSEIDON2_16_V3_2.to_vec())
                 .try_into()
                 .unwrap();
-            risc0_verifier::v3_1()
+            risc0_verifier::v3_2()
                 .inject_native_poseidon2_if_needed()
                 .verify(vk, proof.take_proof(), journal)
                 .unwrap()
@@ -123,15 +123,15 @@ mod benchmarks {
 
     #[benchmark]
     fn verify_poseidon2_22_not_accelerated() {
-        let vk = (*VALID_VK_V3_1).into();
+        let vk = (*VALID_VK_V3_2).into();
         let journal = risc0_verifier::Journal::new(PUBS_22.to_vec());
 
         #[block]
         {
-            let proof: crate::R0Proof = Proof::V3_1(PROOF_POSEIDON2_22_V3_1.to_vec())
+            let proof: crate::R0Proof = Proof::V3_2(PROOF_POSEIDON2_22_V3_2.to_vec())
                 .try_into()
                 .unwrap();
-            risc0_verifier::v3_1()
+            risc0_verifier::v3_2()
                 .verify(vk, proof.take_proof(), journal)
                 .unwrap()
         }
@@ -139,15 +139,15 @@ mod benchmarks {
 
     #[benchmark]
     fn verify_poseidon2_22_accelerated() {
-        let vk = (*VALID_VK_V3_1).into();
+        let vk = (*VALID_VK_V3_2).into();
         let journal = risc0_verifier::Journal::new(PUBS_22.to_vec());
 
         #[block]
         {
-            let proof: crate::R0Proof = Proof::V3_1(PROOF_POSEIDON2_22_V3_1.to_vec())
+            let proof: crate::R0Proof = Proof::V3_2(PROOF_POSEIDON2_22_V3_2.to_vec())
                 .try_into()
                 .unwrap();
-            risc0_verifier::v3_1()
+            risc0_verifier::v3_2()
                 .inject_native_poseidon2_if_needed()
                 .verify(vk, proof.take_proof(), journal)
                 .unwrap()
