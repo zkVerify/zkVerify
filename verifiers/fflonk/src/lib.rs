@@ -52,12 +52,14 @@ impl Verifier for Fflonk {
         raw_proof: &Self::Proof,
         raw_pubs: &Self::Pubs,
     ) -> Result<Option<Weight>, VerifyError> {
-        let vk: fflonk_verifier::VerificationKey = vk
-            .clone()
-            .try_into_fflonk_vk_unchecked()
+        // Every key reaching here passed `validate_vk` (on registration or inline submission): skip
+        // its costly point checks, but keep rejecting any scalar >= r or coordinate >= q.
+        let vk = fflonk_verifier::VerificationKey::try_from_validated(&vk.into())
             .map_err(|e| log::debug!("Invalid Vk: {e:?}"))
             .map_err(|_| VerifyError::InvalidVerificationKey)?;
-        let pubs: fflonk_verifier::Public = (*raw_pubs).into();
+        let pubs = fflonk_verifier::Public::try_from(*raw_pubs)
+            .map_err(|e| log::debug!("Invalid public input: {e:?}"))
+            .map_err(|_| VerifyError::InvalidInput)?;
         let proof = fflonk_verifier::Proof::try_from(raw_proof)
             .map_err(|e| log::debug!("Cannot extract raw proof data: {e:?}"))
             .map_err(|_| VerifyError::InvalidProofData)?;
@@ -76,9 +78,7 @@ impl Verifier for Fflonk {
     }
 
     fn validate_vk(vk: &Self::Vk) -> Result<(), VerifyError> {
-        let _: fflonk_verifier::VerificationKey = vk
-            .clone()
-            .try_into()
+        fflonk_verifier::VerificationKey::try_from(vk)
             .map_err(|e| log::debug!("Invalid Vk: {e:?}"))
             .map_err(|_| VerifyError::InvalidVerificationKey)?;
         Ok(())
