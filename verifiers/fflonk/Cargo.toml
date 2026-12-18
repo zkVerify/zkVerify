@@ -15,21 +15,21 @@ targets = ["x86_64-unknown-linux-gnu"]
 codec = { workspace = true }
 scale-info = { workspace = true }
 sp-core = { workspace = true }
-fflonk_verifier = { git = "https://github.com/zkVerify/fflonk_verifier.git", default-features = false, tag = "v0.4.0" }
+# TODO: replace with the release tag once zkVerify/fflonk_verifier#14 is merged and tagged
+fflonk_verifier = { git = "https://github.com/zkVerify/fflonk_verifier.git", default-features = false, branch = "lg/canonical-public-inputs" }
 log = "0.4.20"
 hex-literal = { workspace = true, optional = true }
 frame-support = { workspace = true }
 frame-system = { workspace = true }
 frame-benchmarking = { workspace = true, optional = true }
 pallet-verifiers = { workspace = true }
-substrate-bn = "0.6.0"
 serde_json = { version = "1.0.117", optional = true, default-features = false }
 sp-io = { workspace = true, optional = true }
 
 [dev-dependencies]
 fflonk_verifier = { git = "https://github.com/zkVerify/fflonk_verifier.git", default-features = false, features = [
     "serde",
-], tag = "v0.4.0" }
+], branch = "lg/canonical-public-inputs" }
 hex-literal = { workspace = true }
 serde_json = { version = "1.0.117" }
 pallet-balances = { workspace = true }

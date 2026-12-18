@@ -40,6 +40,21 @@ fn validate_valid_vk() {
     assert!(Fflonk::validate_vk(&vk).is_ok())
 }
 
+/// The vk hash is the keccak of the SCALE encoded `Vk`: it must not change, since registered keys
+/// and statements already reference it.
+#[test]
+fn keep_the_vk_hash_stable() {
+    let vk = fflonk_key();
+
+    assert_eq!(codec::Encode::encode(&vk).len(), 513);
+    assert_eq!(
+        Fflonk::vk_hash(&vk),
+        sp_core::H256(hex_literal::hex!(
+            "6fc9745758412a2fd89c21be8542239c860a076620d44a8c7ee933539c0581f7"
+        ))
+    );
+}
+
 #[test]
 fn reject_malformed_vk() {
     let mut vk = fflonk_key();
@@ -52,9 +67,158 @@ fn reject_malformed_vk() {
     );
 }
 
+mod reject_vk_with_a_non_canonical_scalar {
+    use super::*;
+
+    /// The BN254 scalar field order `r`.
+    fn r() -> U256 {
+        U256::from_big_endian(&hex_literal::hex!(
+            "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+        ))
+    }
+
+    /// `v + r` is the same field element as `v` but a different encoding, and so a different
+    /// vk hash: it must be rejected both on registration and on verification.
+    fn assert_rejected(vk: crate::vk::Vk) {
+        assert_eq!(
+            Fflonk::validate_vk(&vk),
+            Err(VerifyError::InvalidVerificationKey)
+        );
+        assert_eq!(
+            Fflonk::verify_proof(&vk, &VALID_PROOF, &VALID_PUBS),
+            Err(VerifyError::InvalidVerificationKey)
+        );
+    }
+
+    fn with_scalar_plus_r(index: usize) {
+        let mut vk = fflonk_key();
+        let scalar = vk.mut_scalars().into_iter().nth(index).unwrap();
+        *scalar = *scalar + r();
+
+        assert_rejected(vk);
+    }
+
+    #[test]
+    fn k1() {
+        with_scalar_plus_r(0)
+    }
+
+    #[test]
+    fn k2() {
+        with_scalar_plus_r(1)
+    }
+
+    #[test]
+    fn w() {
+        with_scalar_plus_r(2)
+    }
+
+    #[test]
+    fn w3() {
+        with_scalar_plus_r(3)
+    }
+
+    #[test]
+    fn w4() {
+        with_scalar_plus_r(4)
+    }
+
+    #[test]
+    fn w8() {
+        with_scalar_plus_r(5)
+    }
+
+    #[test]
+    fn wr() {
+        with_scalar_plus_r(6)
+    }
+
+    #[test]
+    fn all_of_them() {
+        let mut vk = fflonk_key();
+        let r = r();
+        for scalar in vk.mut_scalars() {
+            *scalar = *scalar + r;
+        }
+
+        assert_rejected(vk);
+    }
+
+    #[test]
+    fn equal_to_r() {
+        let mut vk = fflonk_key();
+        *vk.mut_k1() = r();
+
+        assert_rejected(vk);
+    }
+
+    #[test]
+    fn but_accept_the_largest_canonical_one() {
+        let mut vk = fflonk_key();
+        *vk.mut_k1() = r() - U256::one();
+
+        // A canonical but wrong value: the key is well formed, the proof just doesn't verify
+        assert_eq!(Fflonk::validate_vk(&vk), Ok(()));
+        assert_eq!(
+            Fflonk::verify_proof(&vk, &VALID_PROOF, &VALID_PUBS),
+            Err(VerifyError::VerifyError)
+        );
+    }
+}
+
 mod reject {
 
     use super::*;
+
+    /// `v + k*r` is the same field element as `v` but a different statement.
+    #[test]
+    fn non_canonical_pubs() {
+        let vk = fflonk_key();
+        let r = U256::from_big_endian(&hex_literal::hex!(
+            "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+        ));
+        let valid = U256::from_big_endian(&VALID_PUBS);
+        let mut k = 1;
+        while let Some(value) = r
+            .checked_mul(U256::from(k))
+            .and_then(|kr| kr.checked_add(valid))
+        {
+            assert_eq!(
+                Fflonk::verify_proof(&vk, &VALID_PROOF, &value.to_big_endian()),
+                Err(VerifyError::InvalidInput),
+                "pubs + {k}*r"
+            );
+            k += 1;
+        }
+        assert!(k > 1);
+    }
+
+    #[test]
+    fn pubs_equal_to_r_or_above() {
+        let vk = fflonk_key();
+        let r =
+            hex_literal::hex!("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001");
+
+        for pubs in [r, [0xff; 32]] {
+            assert_eq!(
+                Fflonk::verify_proof(&vk, &VALID_PROOF, &pubs),
+                Err(VerifyError::InvalidInput)
+            );
+        }
+    }
+
+    /// The largest canonical value is well formed: it's just not the statement this proof is for.
+    #[test]
+    fn not_the_largest_canonical_pubs() {
+        let vk = fflonk_key();
+        let r_minus_one =
+            hex_literal::hex!("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000");
+
+        assert_eq!(
+            Fflonk::verify_proof(&vk, &VALID_PROOF, &r_minus_one),
+            Err(VerifyError::VerifyError)
+        );
+    }
 
     #[test]
     fn invalid_pubs() {
