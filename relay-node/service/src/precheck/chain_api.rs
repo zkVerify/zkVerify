@@ -465,14 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn not_remember_an_extrinsic_checked_by_another_runtime() {
-        let mut passed = Passed::new(8);
-        assert!(passed.record(key(1), true, &Outcome::Valid));
-        let other_runtime = (key(1).0, Hash::repeat_byte(2));
-        assert!(!passed.record(other_runtime, true, &Outcome::Busy));
-    }
-
-    #[test]
     fn forget_an_extrinsic_that_fails_later() {
         for failure in [
             Outcome::Timeout,

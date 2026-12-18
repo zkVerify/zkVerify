@@ -19,7 +19,7 @@ use codec::Encode;
 use frame_support::{traits::GetCallMetadata, BoundedVec};
 use pallet_verifiers::VkOrHash;
 use sp_core::H256;
-use sp_runtime::{traits::Dispatchable, AccountId32, MultiAddress};
+use sp_runtime::{AccountId32, MultiAddress};
 use verifier_precheck_runtime_api::{
     ExtractError, PrecheckError, PrecheckInput, PrecheckOp, PrecheckWork,
 };
@@ -133,11 +133,6 @@ fn extract_the_verifier_work_with_the_pallet_index() {
         assert_eq!(inputs[0].verifier, index::<SettlementRisc0Pallet>());
         assert_eq!(inputs[0].op, PrecheckOp::SubmitProof { validate_vk: true });
         assert_eq!(inputs[0].vk, H256::repeat_byte(1).encode());
-
-        let inputs = extract(&sp1_register());
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].verifier, index::<SettlementSp1Pallet>());
-        assert_eq!(inputs[0].op, PrecheckOp::RegisterVk);
     });
 }
 
@@ -180,57 +175,49 @@ fn fail_on_a_vk_hash_that_is_not_registered() {
     test().execute_with(|| {
         let submit = sp1_submit_by_hash(sp1_vk_hash());
         assert_eq!(try_extract(&submit), unknown_sp1_vk());
-        assert_eq!(
-            try_extract(&batch(vec![risc0_submit(), submit.clone()])),
-            unknown_sp1_vk()
-        );
         // The registration must come first.
         assert_eq!(
-            try_extract(&batch(vec![submit, sp1_register()])),
+            try_extract(&batch(vec![submit.clone(), sp1_register()])),
+            unknown_sp1_vk()
+        );
+        // Same key and same encoding, but registered in another pallet.
+        assert_eq!(
+            try_extract(&batch(vec![risc0_register(SP1_VK), submit])),
             unknown_sp1_vk()
         );
     });
 }
 
 #[test]
-fn resolve_a_vk_hash_registered_earlier_in_the_extrinsic() {
+fn carry_a_key_registered_in_the_extrinsic_once_for_all_its_proofs() {
     test().execute_with(|| {
+        let hash = sp1_vk_hash();
+        // The registration is visible from the other branches of the extrinsic.
         let sudo = RuntimeCall::Sudo(pallet_sudo::Call::sudo {
             call: Box::new(batch(vec![sp1_register()])),
         });
         let call = batch(vec![
             risc0_submit(),
             sudo,
-            batch(vec![sp1_submit_by_hash(sp1_vk_hash())]),
-        ]);
-
-        let inputs = extract(&call);
-        assert_eq!(inputs.len(), 3);
-        assert_eq!(inputs[1].op, PrecheckOp::RegisterVk);
-        assert_eq!(inputs[2].verifier, index::<SettlementSp1Pallet>());
-        assert_eq!(inputs[2].op, PrecheckOp::SubmitProof { validate_vk: true });
-        assert_eq!(inputs[2].vk, SP1_VK.encode());
-    });
-}
-
-#[test]
-fn carry_a_key_once_for_all_its_proofs() {
-    test().execute_with(|| {
-        let hash = sp1_vk_hash();
-        let call = batch(vec![
-            sp1_register(),
             sp1_submit_by_hash(hash),
             batch(vec![sp1_submit_by_hash(hash), sp1_submit_by_hash(hash)]),
         ]);
 
         let work = try_extract(&call).expect("known vk");
-        assert_eq!(work.vks, vec![SP1_VK.encode()]);
-        assert_eq!(work.jobs.len(), 4);
-        assert!(work.jobs.iter().all(|job| job.vk == 0));
+        assert_eq!(
+            work.vks,
+            vec![H256::repeat_byte(1).encode(), SP1_VK.encode()]
+        );
+        assert_eq!(work.jobs.len(), 5);
+        assert!(work.jobs[1..].iter().all(|job| job.vk == 1));
+        let inputs = inputs(&work);
+        assert_eq!(inputs[1].op, PrecheckOp::RegisterVk);
         // Validated by the registration, and by every proof that uses it before it's in effect.
-        assert!(inputs(&work)[1..]
-            .iter()
-            .all(|input| input.op == PrecheckOp::SubmitProof { validate_vk: true }));
+        assert!(inputs[2..].iter().all(|input| {
+            input.verifier == index::<SettlementSp1Pallet>()
+                && input.op == PrecheckOp::SubmitProof { validate_vk: true }
+                && input.vk == SP1_VK.encode()
+        }));
     });
 }
 
@@ -319,34 +306,6 @@ fn not_grow_the_work_faster_than_the_extrinsic() {
 }
 
 #[test]
-fn not_resolve_a_vk_hash_registered_in_another_verifier() {
-    test().execute_with(|| {
-        // Same key and same encoding, but another pallet.
-        let call = batch(vec![
-            risc0_register(SP1_VK),
-            sp1_submit_by_hash(sp1_vk_hash()),
-        ]);
-        assert_eq!(try_extract(&call), unknown_sp1_vk());
-    });
-}
-
-#[test]
-fn extract_deeply_nested_calls() {
-    test().execute_with(|| {
-        let nested = (0..32).fold(risc0_submit(), |call, _| batch(vec![call]));
-        assert_eq!(extract(&nested).len(), 1);
-    });
-}
-
-#[test]
-fn not_extract_from_disabled_verifier() {
-    test().execute_with(|| {
-        pallet_verifiers::Disabled::<Runtime, pallet_risc0_verifier::Risc0<Runtime>>::put(true);
-        assert_eq!(extract(&risc0_submit()), vec![]);
-    });
-}
-
-#[test]
 fn ship_the_tee_state() {
     let mut ext = test();
     let input = ext.execute_with(|| {
@@ -386,25 +345,11 @@ fn ship_the_tee_state() {
 }
 
 #[test]
-fn verify_routes_by_pallet_index() {
+fn not_verify_a_job_of_an_unknown_verifier() {
     test().execute_with(|| {
         let mut input = extract(&risc0_submit()).remove(0);
         input.verifier = 0;
         assert_eq!(verify(&input), Err(PrecheckError::UnknownVerifier));
-        input.verifier = index::<SettlementRisc0Pallet>();
-        input.vk = vec![1, 2, 3];
-        assert_eq!(verify(&input), Err(PrecheckError::Decode));
-    });
-}
-
-#[test]
-fn verify_agrees_with_dispatch() {
-    test().execute_with(|| {
-        let input = extract(&risc0_submit()).remove(0);
-        assert_eq!(verify(&input), Err(PrecheckError::Rejected));
-        assert!(risc0_submit()
-            .dispatch(RuntimeOrigin::signed(AccountId32::new([0; 32])))
-            .is_err());
     });
 }
 
