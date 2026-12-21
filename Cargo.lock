@@ -3787,8 +3787,8 @@ dependencies = [
 
 [[package]]
 name = "ezkl-no-std"
-version = "0.1.0"
-source = "git+https://github.com/zkVerify/ezkl_verifier.git?tag=v0.1.0#a7251b17acc62a893a63bfc664731d010c091eb4"
+version = "0.1.1"
+source = "git+https://github.com/zkVerify/ezkl_verifier.git?branch=dr/hardening#6ef39a6b74b136a4e35fdf5f70836a2b74442fbb"
 dependencies = [
  "ark-bn254 0.5.0",
  "ark-bn254-ext",
