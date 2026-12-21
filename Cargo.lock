@@ -4006,7 +4006,7 @@ dependencies = [
 [[package]]
 name = "fflonk_verifier"
 version = "0.6.0"
-source = "git+https://github.com/zkVerify/fflonk_verifier.git?branch=lg/canonical-public-inputs#fbb439231c37915c014aa63727235cbbac33172b"
+source = "git+https://github.com/zkVerify/fflonk_verifier.git?branch=lg/canonical-public-inputs#3ae3dfa7c67c8124baf35ddd2fda0397114f5693"
 dependencies = [
  "digest 0.10.7",
  "ethnum",

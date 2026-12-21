@@ -166,6 +166,66 @@ mod reject_vk_with_a_non_canonical_scalar {
     }
 }
 
+/// A point is a Jacobian `(x, y, z)` triple, but `z` must be 1: any other `z` is another
+/// encoding, and so another vk hash, of the same point, and `z = 0` is the point at infinity.
+mod reject_vk_with_a_non_affine_point {
+    use super::*;
+
+    /// The BN254 base field order `q`.
+    fn q() -> U256 {
+        U256::from_big_endian(&hex_literal::hex!(
+            "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+        ))
+    }
+
+    fn mul(a: U256, b: U256) -> U256 {
+        U256::try_from(a.full_mul(b) % q()).unwrap()
+    }
+
+    fn assert_rejected(vk: crate::vk::Vk) {
+        assert_eq!(
+            Fflonk::validate_vk(&vk),
+            Err(VerifyError::InvalidVerificationKey)
+        );
+        assert_eq!(
+            Fflonk::verify_proof(&vk, &VALID_PROOF, &VALID_PUBS),
+            Err(VerifyError::InvalidVerificationKey)
+        );
+    }
+
+    #[test]
+    fn c0_at_infinity() {
+        let mut vk = fflonk_key();
+        vk.c0.2 .0 = U256::zero();
+
+        assert_rejected(vk);
+    }
+
+    #[test]
+    fn c0_rescaled() {
+        // (l^2 x, l^3 y, l) is the same point as (x, y, 1)
+        let mut vk = fflonk_key();
+        let l = U256::from(2);
+        let l2 = mul(l, l);
+        vk.c0.0 .0 = mul(vk.c0.0 .0, l2);
+        vk.c0.1 .0 = mul(vk.c0.1 .0, mul(l2, l));
+        vk.c0.2 .0 = l;
+
+        assert_rejected(vk);
+    }
+
+    #[test]
+    fn x2_with_z_other_than_one() {
+        for (real, imaginary) in [(0, 0), (0, 1), (1, 1), (2, 0)] {
+            let mut vk = fflonk_key();
+            vk.x2.2 .0 .0 = U256::from(real);
+            vk.x2.2 .1 .0 = U256::from(imaginary);
+
+            assert_rejected(vk);
+        }
+    }
+}
+
 mod reject {
 
     use super::*;
