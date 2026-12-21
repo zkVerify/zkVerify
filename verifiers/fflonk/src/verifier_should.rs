@@ -93,7 +93,7 @@ mod reject_vk_with_a_non_canonical_scalar {
     fn with_scalar_plus_r(index: usize) {
         let mut vk = fflonk_key();
         let scalar = vk.mut_scalars().into_iter().nth(index).unwrap();
-        *scalar = *scalar + r();
+        *scalar += r();
 
         assert_rejected(vk);
     }
@@ -138,7 +138,7 @@ mod reject_vk_with_a_non_canonical_scalar {
         let mut vk = fflonk_key();
         let r = r();
         for scalar in vk.mut_scalars() {
-            *scalar = *scalar + r;
+            *scalar += r;
         }
 
         assert_rejected(vk);
