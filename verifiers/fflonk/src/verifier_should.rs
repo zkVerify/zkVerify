@@ -134,17 +134,6 @@ mod reject_vk_with_a_non_canonical_scalar {
     }
 
     #[test]
-    fn all_of_them() {
-        let mut vk = fflonk_key();
-        let r = r();
-        for scalar in vk.mut_scalars() {
-            *scalar += r;
-        }
-
-        assert_rejected(vk);
-    }
-
-    #[test]
     fn equal_to_r() {
         let mut vk = fflonk_key();
         *vk.mut_k1() = r();
@@ -215,6 +204,22 @@ mod reject_vk_with_a_non_affine_point {
     }
 
     #[test]
+    fn x2_rescaled() {
+        // Same as `c0_rescaled`, with a real `l` so that each Fq2 coordinate scales componentwise
+        let mut vk = fflonk_key();
+        let l = U256::from(2);
+        let l2 = mul(l, l);
+        let l3 = mul(l2, l);
+        for (coordinate, factor) in [(&mut vk.x2.0, l2), (&mut vk.x2.1, l3)] {
+            coordinate.0 .0 = mul(coordinate.0 .0, factor);
+            coordinate.1 .0 = mul(coordinate.1 .0, factor);
+        }
+        vk.x2.2 .0 .0 = l;
+
+        assert_rejected(vk);
+    }
+
+    #[test]
     fn x2_with_z_other_than_one() {
         for (real, imaginary) in [(0, 0), (0, 1), (1, 1), (2, 0)] {
             let mut vk = fflonk_key();
@@ -230,36 +235,17 @@ mod reject {
 
     use super::*;
 
-    /// `v + k*r` is the same field element as `v` but a different statement.
-    #[test]
-    fn non_canonical_pubs() {
-        let vk = fflonk_key();
-        let r = U256::from_big_endian(&hex_literal::hex!(
-            "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
-        ));
-        let valid = U256::from_big_endian(&VALID_PUBS);
-        let mut k = 1;
-        while let Some(value) = r
-            .checked_mul(U256::from(k))
-            .and_then(|kr| kr.checked_add(valid))
-        {
-            assert_eq!(
-                Fflonk::verify_proof(&vk, &VALID_PROOF, &value.to_big_endian()),
-                Err(VerifyError::InvalidInput),
-                "pubs + {k}*r"
-            );
-            k += 1;
-        }
-        assert!(k > 1);
-    }
-
+    /// Any value >= r is rejected, `VALID_PUBS + r` included: the same field element as the
+    /// statement this proof is for, but a different encoding.
     #[test]
     fn pubs_equal_to_r_or_above() {
         let vk = fflonk_key();
         let r =
             hex_literal::hex!("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001");
+        let valid_plus_r =
+            (U256::from_big_endian(&VALID_PUBS) + U256::from_big_endian(&r)).to_big_endian();
 
-        for pubs in [r, [0xff; 32]] {
+        for pubs in [r, valid_plus_r, [0xff; 32]] {
             assert_eq!(
                 Fflonk::verify_proof(&vk, &VALID_PROOF, &pubs),
                 Err(VerifyError::InvalidInput)

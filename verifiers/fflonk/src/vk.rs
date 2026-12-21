@@ -55,7 +55,10 @@ pub struct Vk {
 
 // The SCALE layout above is what zkVerify hashes to compute the vk hash: it must not change.
 // `fflonk_verifier` rejects any scalar >= r or coordinate >= q instead of reducing it, so `v` and
-// `v + r` can't be registered as two keys with different hashes.
+// `v + r` can't be registered as two keys with different hashes. Likewise `x2` and `c0` are
+// Jacobian `(x, y, z)` triples but must be affine, `z == 1` (`Fq2(1, 0)` for `x2`): any other `z`
+// is another encoding, and so another hash, of the same point, and `z == 0` is the point at
+// infinity. A key with `z != 1` is rejected.
 
 impl From<&Vk> for fflonk_verifier::RawVerificationKey {
     fn from(vk: &Vk) -> Self {
