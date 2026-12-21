@@ -290,16 +290,24 @@ ignore = [
     "RUSTSEC-2026-0380", # CRITICAL — Cranelift SSA value index bit-packing overflow -> miscompilation.
     # https://rustsec.org/advisories/RUSTSEC-2026-0380 ->
     # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-897f-g5gm-fmxm
-    # Both affect wasmtime v35.0.0 with default settings (0379 on aarch64 only, 0380 on every
-    # architecture) and both need a specially crafted Wasm module (a `br_table` with >~256k targets,
-    # or a function body with an enormous number of SSA values). NOT a configuration we can opt
+    "RUSTSEC-2026-0634", # CRITICAL — Cranelift spillslot index (24-bit) wraps -> miscompilation.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0634 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-grwg-pjfq-cww7
+    "RUSTSEC-2026-0637", # CRITICAL — Cranelift jump offsets wrap near 2 GiB -> wrong jump target.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0637 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-wpp4-fx5c-2pjv
+    # All four affect wasmtime v35.0.0 with default settings (0379 on aarch64 only, the others on
+    # every architecture) and all need a specially crafted, very large Wasm module (a `br_table`
+    # with >~256k targets, a function body with an enormous number of SSA values or >2^24
+    # spillslots, or machine code approaching 2 GiB). NOT a configuration we can opt
     # out of: this is accepted as a residual risk, mitigated by who can supply Wasm to our nodes.
     # wasmtime only compiles (1) the relay runtime, which changes only through root/governance
     # `set_code`, and (2) PVFs of onboarded parachains. Permissionless parachain onboarding is
     # disabled: `paras_registrar` has `ParaDeposit = DataDepositPerByte = Balance::MAX`
     # (runtime/zkverify/src/parachains.rs), so paras are added only via root (`ParasSudoWrapper`).
     # PVFs are additionally prepared/executed in sandboxed worker processes (polkadot-node-core-pvf).
-    # No patched 35.x release exists (fixes are in 36.0.19/48.0.7/49.0.4) and
+    # No patched 35.x release exists (fixes are in 36.0.19/48.0.7/49.0.4 for 0379/0380 and
+    # 36.0.24/48.0.11/50.0.4/51.0.1 for 0634/0637) and
     # sc-executor-wasmtime 0.43.0 requires wasmtime "35.0.0", pinned by polkadot-sdk stable2512.
     # Upstream moved to wasmtime ^36.0.7 in sc-executor-wasmtime 0.47.0: the real fix is the next
     # polkadot-sdk bump. Remove these entries as soon as that happens.
@@ -440,6 +448,54 @@ ignore = [
     # on stable (release images use rust:1-bookworm; nightly is used only by the udeps job, which
     # ships no binary), so only the serial/AVX2 backends exist, and they are unaffected. The runtime
     # is wasm32, which is not x86_64 anyway. Unaffected.
+    # The wasmtime v35.0.0 advisories below are fixed only in 36.0.24+ (36.0.25+ for 0691/0693),
+    # which polkadot-sdk stable2512 cannot use (sc-executor-wasmtime 0.43.0 requires "35.0.0").
+    # Our wasmtime build has no `component-model`, `async` or `winch` features (`cargo tree -p
+    # wasmtime@35.0.0 -e features -i wasmtime@35.0.0`), and its only users, sc-executor-wasmtime
+    # 0.43.0 and sp-wasm-interface 24.0.0, run core Wasm modules synchronously with Cranelift.
+    "RUSTSEC-2026-0633", # wasmtime v35.0.0 — memory corruption instantiating a component's inner module.
+    "RUSTSEC-2026-0646", # wasmtime v35.0.0 — component self-instantiation with resources panics.
+    "RUSTSEC-2026-0648", # wasmtime v35.0.0 — lists of zero-sized types consume no hostcall fuel.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0633 / -0646 / -0648 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-m52w-cccm-qw7c
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-6gh3-x826-qmwh
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-fc7q-w4mv-833p
+    # Component model only. The `component-model` feature is not enabled, so the affected code is
+    # not compiled. Unaffected.
+    "RUSTSEC-2026-0691", # wasmtime v35.0.0 — nested Wasm entry on an async fiber gets fresh stack limit.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0691 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-gcf4-4grr-pjg8
+    # Needs async fibers (`call_async`) plus component-model `realloc` re-entry. Neither the `async`
+    # nor the `component-model` feature is enabled. Unaffected.
+    "RUSTSEC-2026-0642", # wasmtime v35.0.0 — stale stack limit on re-entry on another native stack.
+    "RUSTSEC-2026-0693", # wasmtime v35.0.0 — GC on another thread misses Wasm stack roots.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0642 / -0693 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-6f38-8qp3-g7gf
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-2fwf-9c8x-wc25
+    # Only affect embedders whose host functions move `Caller`/`Store` to another thread (or onto a
+    # new stack, e.g. with `stacker`) and re-enter Wasm or GC there. Substrate host functions never
+    # call back into Wasm: sc-executor-wasmtime calls the runtime entry point once, from the thread
+    # that owns the Store, and never sends the Store or Caller to another thread. Unaffected.
+    "RUSTSEC-2026-0640", # wasmtime v35.0.0 — invalid roots from `OwnedRooted`/`ManuallyRooted` downcasts.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0640 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5465-gf7f-ghgp
+    # A host-API bug ("Wasm guest code cannot trigger this issue"): only reachable when the embedder
+    # downcasts a `ManuallyRooted`/`OwnedRooted` GC ref to a struct/array ref. Neither
+    # sc-executor-wasmtime nor sp-wasm-interface uses any GC ref API. Unaffected.
+    "RUSTSEC-2026-0638", # wasmtime v35.0.0 — Cranelift LICM makes execution superlinear in fuel use.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0638 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-pv4f-cfmc-gph7
+    # Only breaks fuel metering (`Config::consume_fuel`). sc-executor-wasmtime never enables fuel;
+    # execution time is bounded by block weights and PVF execution timeouts instead. Unaffected.
+    "RUSTSEC-2026-0639", # wasmtime v35.0.0 — `memory.copy`/`memory.fill` lack Spectre guards.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0639 ->
+    # https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-2w65-gj86-pqc2
+    # Needs the bulk memory proposal, a high-precision timer for the guest, and Wasm from several
+    # trust domains in one process. Bulk memory is turned off: sc-executor 0.47.0 sets
+    # `wasm_bulk_memory: false` for the runtime, and PVFs enable it only with the
+    # `WasmExtBulkMemory` executor param, which our runtime never sets. With it off, wasmtime
+    # rejects modules that use `memory.copy`/`memory.fill`. Substrate also gives the guest no clock,
+    # and PVFs run in separate worker processes. Unaffected.
 ]
 informational_warnings = ["unmaintained", "yanked"]
 
