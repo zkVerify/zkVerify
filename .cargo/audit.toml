@@ -354,18 +354,16 @@ ignore = [
     # https://github.com/RustCrypto/crypto-bigint/pull/1365
     # Secret-dependent branches in sub/CTZ/div_rem/Montgomery mul/invert: a timing side channel
     # that only matters when those operations run on SECRET integers. Comes only from
-    # elliptic-curve v0.13.8 (k256 0.13.4, p256 0.13.2, p384 0.13.1, p521 0.13.3). Fix is only in
-    # 0.7.6 (no patched 0.5.x), which needs elliptic-curve 0.14 and the 0.14 curve crates; the
-    # consumers (sp-core/frame-support from polkadot-sdk stable2512, tee-verifier/x509-verify)
-    # require 0.13. No consumer handles secret keys with these crates:
+    # elliptic-curve v0.13.8 (k256 0.13.4). Fix is only in 0.7.6 (no patched 0.5.x), which needs
+    # elliptic-curve 0.14 and k256 0.14; the consumers (sp-core/frame-support from polkadot-sdk
+    # stable2512, bip32/subxt-signer) require 0.13. No consumer handles secret keys with k256:
     # - sp-core v39.0.0 uses k256 for ECDSA only under `not(feature = "std")` (src/ecdsa.rs:28-42),
     #   i.e. inside the runtime Wasm, which holds no keys (signing goes through keystore host
     #   functions). The node (std) signs with the `secp256k1` crate (libsecp256k1), not k256.
     # - frame-support v45.1.0 uses k256 only in `ECDSAExt::to_eth_address` (public key decoding).
     # - subxt-signer v0.43.0 uses bip32/k256 only in its `eth` module; its only consumer,
     #   frame-benchmarking-cli v53.0.0, uses just `sr25519::dev::alice()` (remark_builder.rs:110).
-    # - tee-verifier v0.2.0 and x509-verify v0.4.8 use p256/p384/p521 only through `VerifyingKey`
-    #   to check attestation quote and certificate signatures, all over public data. Unaffected.
+    # Unaffected. (tee-verifier >= 0.3.0 uses elliptic-curve 0.14 / crypto-bigint 0.7.)
     # zstd v0.12.4 / zstd-safe v6.0.6 and zstd v0.13.3 / zstd-safe v7.2.4 — batch of advisories
     # from https://github.com/gyscos/zstd-rs/pull/384 (fixed only in zstd >=0.14.3 / zstd-safe
     # >=8.2.0, no patched 0.12.x/0.13.x or 6.x/7.x release). zstd 0.12.4 comes from
@@ -418,27 +416,6 @@ ignore = [
     # Requires the same context to be used for both streaming and one-shot calls. In the zstd
     # crate, the one-shot `bulk::Decompressor` owns its own `DCtx` that never streams, and the
     # streaming Encoder/Decoder own separate contexts; callers do not use dictionaries. Unaffected.
-    "RUSTSEC-2026-0574", # heapless v0.8.0 — UAF in `SortedLinkedList` `FindMutView::pop` (unsound).
-    "RUSTSEC-2026-0575", # heapless v0.8.0 — `spsc` `peek` uses Relaxed ordering (unsound).
-    "RUSTSEC-2026-0576", # heapless v0.8.0 — `IndexMap::truncate` breaks indices (unsound).
-    "RUSTSEC-2026-0577", # heapless v0.8.0 — panicking element `Drop` breaks invariants (unsound).
-    "RUSTSEC-2026-0578", # heapless v0.8.0 — `SortedLinkedList::zeroize` breaks invariants (unsound).
-    "RUSTSEC-2026-0579", # heapless v0.8.0 — `Deque::try_from` broken when full (unsound).
-    "RUSTSEC-2026-0580", # heapless v0.8.0 — treiber stack race in `pool` allocators (unsound).
-    "RUSTSEC-2026-0581", # heapless v0.8.0 — `Deque::make_contiguous` OOB write (unsound).
-    "RUSTSEC-2026-0582", # heapless v0.8.0 — `IndexMap::insert` at u16::MAX entries (unsound).
-    # All the heapless CVEs *will* be removed before the next release, which will bump this dependency
-    # the
-    # https://rustsec.org/advisories/RUSTSEC-2026-0574 / -0575 / -0576 / -0577 / -0578 / -0579 /
-    # -0580 / -0581 / -0582
-    # Chain: pallet-tee-verifier / tee-verifier v0.2.0 -> serde-json-core 0.6.0 -> heapless 0.8.0
-    # (`heapless` feature turned on by tee-verifier). Fix is heapless >= 0.9.4, which needs
-    # serde-json-core 0.7 in both this workspace and tee-verifier (a new tee-verifier release).
-    # Every advisory names specific APIs: Deque, IndexMap, SortedLinkedList, spsc, HistoryBuf,
-    # the pool allocators, and `vec::IntoIter::drop` with panicking element destructors. The only
-    # heapless types used are `String` and `Vec<u8>` (serde-json-core ser/de and tee-verifier's
-    # `to_vec` of the TCB info); `u8` has no destructor, and nothing builds an IntoIter. None of the
-    # affected functions is called. Unaffected.
     "RUSTSEC-2026-0620", # curve25519-dalek v4.1.3 — wrong scalar mul in the AVX-512 backend.
     # https://rustsec.org/advisories/RUSTSEC-2026-0620 ->
     # https://github.com/dalek-cryptography/curve25519-dalek/issues/934
