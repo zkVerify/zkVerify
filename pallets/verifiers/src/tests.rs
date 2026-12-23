@@ -823,3 +823,165 @@ fn verifier_can_define_its_own_storage_version(mut test_ext: sp_io::TestExternal
         );
     });
 }
+
+mod precheck_should {
+    use super::*;
+    use crate::precheck::{PrecheckCall, PrecheckError, PrecheckInput, PrecheckOp, PrecheckVk};
+    use registered_vk::*;
+
+    type Call = super::Call<Test, FakeVerifier>;
+    const VERIFIER: u8 = 7;
+
+    fn submit(vk_or_hash: VkOrHash, proof: u64, pubs: u64) -> Call {
+        Call::submit_proof {
+            vk_or_hash,
+            proof: Box::new(proof),
+            pubs: Box::new(pubs),
+            domain_id: None,
+        }
+    }
+
+    fn extract(call: &Call) -> Option<PrecheckCall> {
+        FakeVerifierPallet::precheck_extract(call)
+    }
+
+    /// The job of a `submit_proof` with an inline key, as the runtime builds it.
+    fn input(call: &Call) -> PrecheckInput {
+        match extract(call) {
+            Some(PrecheckCall::SubmitProof {
+                vk: PrecheckVk::Inline(vk),
+                proof,
+                pubs,
+            }) => PrecheckInput {
+                verifier: VERIFIER,
+                op: PrecheckOp::SubmitProof { validate_vk: true },
+                vk,
+                proof,
+                pubs,
+            },
+            other => panic!("not a submit_proof with an inline vk: {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::submit_proof_with_inline_vk(
+        submit(VkOrHash::from_vk(42), 3, 4),
+        PrecheckCall::SubmitProof {
+            vk: PrecheckVk::Inline(42_u64.encode()),
+            proof: 3_u64.encode(),
+            pubs: 4_u64.encode(),
+        }
+    )]
+    #[case::submit_proof_by_hash(
+        submit(VkOrHash::from_hash(REGISTERED_VK_HASH), 3, 4),
+        PrecheckCall::SubmitProof {
+            vk: PrecheckVk::Hash(REGISTERED_VK_HASH),
+            proof: 3_u64.encode(),
+            pubs: 4_u64.encode(),
+        }
+    )]
+    #[case::register_vk(
+        Call::register_vk { vk: Box::new(42) },
+        PrecheckCall::RegisterVk { vk: 42_u64.encode() }
+    )]
+    fn extract_the_verifier_work(
+        mut test_ext: sp_io::TestExternalities,
+        #[case] call: Call,
+        #[case] expected: PrecheckCall,
+    ) {
+        test_ext.execute_with(|| assert_eq!(extract(&call), Some(expected)));
+    }
+
+    #[rstest]
+    fn read_the_registered_vk(mut def_vk: sp_io::TestExternalities) {
+        def_vk.execute_with(|| {
+            assert_eq!(
+                FakeVerifierPallet::precheck_stored_vk(&REGISTERED_VK_HASH),
+                Some(REGISTERED_VK.encode())
+            );
+            assert_eq!(FakeVerifierPallet::precheck_stored_vk(&H256::zero()), None);
+        });
+    }
+
+    #[test]
+    fn hash_the_vk_like_the_registration() {
+        assert_eq!(
+            FakeVerifierPallet::precheck_vk_hash(&REGISTERED_VK.encode()),
+            Some(REGISTERED_VK_HASH)
+        );
+        assert_eq!(FakeVerifierPallet::precheck_vk_hash(&[1, 2, 3]), None);
+    }
+
+    #[rstest]
+    fn not_extract_other_calls_or_disabled_verifier(mut test_ext: sp_io::TestExternalities) {
+        test_ext.execute_with(|| {
+            assert_eq!(
+                extract(&Call::unregister_vk {
+                    vk_hash: REGISTERED_VK_HASH
+                }),
+                None
+            );
+            DisableStorage::set(Some(true));
+            assert_eq!(extract(&submit(VkOrHash::from_vk(42), 3, 3)), None);
+        });
+    }
+
+    #[rstest]
+    #[case::valid(VkOrHash::from_vk(42), 3, 3, Ok(()))]
+    #[case::invalid_proof(VkOrHash::from_vk(42), 3, 4, Err(PrecheckError::Rejected))]
+    #[case::invalid_inline_vk(VkOrHash::from_vk(0), 3, 3, Err(PrecheckError::Rejected))]
+    fn run_like_dispatch(
+        mut test_ext: sp_io::TestExternalities,
+        #[case] vk_or_hash: VkOrHash,
+        #[case] proof: u64,
+        #[case] pubs: u64,
+        #[case] expected: Result<(), PrecheckError>,
+    ) {
+        test_ext.execute_with(|| {
+            let call = submit(vk_or_hash.clone(), proof, pubs);
+            assert_eq!(FakeVerifierPallet::precheck_run(&input(&call)), expected);
+            assert_eq!(
+                FakeVerifierPallet::submit_proof(
+                    RuntimeOrigin::signed(USER_1),
+                    vk_or_hash,
+                    Box::new(proof),
+                    Box::new(pubs),
+                    None
+                )
+                .is_ok(),
+                expected.is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn run_register_vk() {
+        let input = |vk: u64| PrecheckInput {
+            verifier: VERIFIER,
+            op: PrecheckOp::RegisterVk,
+            vk: vk.encode(),
+            proof: vec![],
+            pubs: vec![],
+        };
+        assert_eq!(FakeVerifierPallet::precheck_run(&input(42)), Ok(()));
+        assert_eq!(
+            FakeVerifierPallet::precheck_run(&input(0)),
+            Err(PrecheckError::Rejected)
+        );
+    }
+
+    #[test]
+    fn reject_undecodable_input() {
+        let input = PrecheckInput {
+            verifier: VERIFIER,
+            op: PrecheckOp::SubmitProof { validate_vk: false },
+            vk: 42_u64.encode(),
+            proof: vec![1, 2, 3],
+            pubs: 3_u64.encode(),
+        };
+        assert_eq!(
+            FakeVerifierPallet::precheck_run(&input),
+            Err(PrecheckError::Decode)
+        );
+    }
+}

@@ -1,0 +1,22 @@
+# Network definition: a single validator (alice) with a proof pre-check timeout short enough to
+# reject an SP1 proof (verification takes tens of milliseconds), and a full node (eve) with the
+# default settings, where the pre-check is off because it doesn't author blocks.
+# To spawn the network described in this file (from e2e-tests folder)
+#     bin/zombienet-linux-x64 -p native spawn ./network_defs/precheck_timeout.toml
+# Additional debug information are printed to the console by setting the env var DEBUG:
+#     DEBUG=zombie* zombienet -p native spawn ./network_defs/precheck_timeout.toml
+
+[relaychain]
+default_command = "zkv-relay"
+default_args = []
+
+chain = "volta-local"
+
+[[relaychain.nodes]]
+name = "alice"
+validator = true
+args = ["--proof-precheck-timeout-ms=5"]
+
+[[relaychain.nodes]]
+name = "eve"
+validator = false

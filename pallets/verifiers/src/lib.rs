@@ -75,6 +75,7 @@ pub use pallet_verifiers_macros::*;
 pub mod common;
 #[allow(missing_docs)]
 pub mod mock;
+pub mod precheck;
 /// The traits and basic implementations for the verifier pallets.
 pub mod traits;
 
@@ -91,6 +92,7 @@ pub mod pallet {
 
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use codec::{DecodeWithMemTracking, Encode};
     use core::default::Default;
     use core::fmt::Debug;
@@ -492,6 +494,79 @@ pub mod pallet {
                 None => unreachable!(),
             });
             Ok(())
+        }
+    }
+
+    impl<T: Config<I>, I: 'static> Pallet<T, I>
+    where
+        I: Verifier,
+    {
+        /// Extract the verification work contained in `call`, if any, for the node-side
+        /// sandboxed pre-check. The runtime resolves the key hashes, against the state (see
+        /// [`Self::precheck_stored_vk`]) and against the keys registered earlier in the same
+        /// extrinsic.
+        ///
+        /// Returns `None` when there is nothing to verify or when the verifier is disabled, so
+        /// the call fails at dispatch before any verification.
+        pub fn precheck_extract(call: &Call<T, I>) -> Option<crate::precheck::PrecheckCall> {
+            use crate::precheck::{PrecheckCall, PrecheckVk};
+
+            if Self::disabled().unwrap_or_default() {
+                return None;
+            }
+            match call {
+                Call::submit_proof {
+                    vk_or_hash,
+                    proof,
+                    pubs,
+                    ..
+                } => Some(PrecheckCall::SubmitProof {
+                    vk: match vk_or_hash {
+                        VkOrHash::Hash(h) => PrecheckVk::Hash(*h),
+                        VkOrHash::Vk(vk) => PrecheckVk::Inline(vk.encode()),
+                    },
+                    proof: proof.encode(),
+                    pubs: pubs.encode(),
+                }),
+                Call::register_vk { vk } => Some(PrecheckCall::RegisterVk { vk: vk.encode() }),
+                _ => None,
+            }
+        }
+
+        /// The SCALE encoded verification key registered in the state with `hash`, if any.
+        pub fn precheck_stored_vk(hash: &H256) -> Option<Vec<u8>> {
+            Vks::<T, I>::get(hash).map(|entry| entry.vk.encode())
+        }
+
+        /// The hash that identifies the SCALE encoded verification key `vk` once registered,
+        /// if it can be decoded.
+        pub fn precheck_vk_hash(vk: &[u8]) -> Option<H256> {
+            let vk = crate::precheck::decode::<I::Vk>(vk).ok()?;
+            Some(I::vk_hash(&vk))
+        }
+
+        /// Run a pre-check job extracted by [`Self::precheck_extract`]: the same verifier calls
+        /// that the dispatch would do, without touching the state.
+        pub fn precheck_run(
+            input: &crate::precheck::PrecheckInput,
+        ) -> Result<(), crate::precheck::PrecheckError> {
+            use crate::precheck::{decode, PrecheckError, PrecheckOp};
+
+            let vk: I::Vk = decode(&input.vk)?;
+            match input.op {
+                PrecheckOp::RegisterVk => I::validate_vk(&vk),
+                PrecheckOp::SubmitProof { validate_vk } => {
+                    let proof: I::Proof = decode(&input.proof)?;
+                    let pubs: I::Pubs = decode(&input.pubs)?;
+                    if validate_vk {
+                        I::validate_vk(&vk)
+                    } else {
+                        Ok(())
+                    }
+                    .and_then(|_| I::verify_proof(&vk, &proof, &pubs).map(|_| ()))
+                }
+            }
+            .map_err(|_| PrecheckError::Rejected)
         }
     }
 
