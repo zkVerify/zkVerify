@@ -6,11 +6,19 @@ import subprocess
 import json
 
 
-def run_key_generator(key_generator_path, args, capture_stderr=False):
+def run_key_generator(key_generator_path, args):
     result = subprocess.run([key_generator_path] + args, capture_output=True, text=True)
     if result.returncode != 0:
         raise Exception(f"Key generator failed: {result.stderr}")
-    return result.stderr if capture_stderr else result.stdout
+    return result.stdout
+
+
+def generate_node_key(key_generator_path):
+    # The key is written to stdout and its peer id to stderr, so both must come from the same run
+    result = subprocess.run([key_generator_path, 'key', 'generate-node-key'], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Exception(f"Key generator failed: {result.stderr}")
+    return result.stdout.strip(), result.stderr.strip()
 
 
 def parse_key_output(output):
@@ -59,21 +67,17 @@ def generate_validator_keys(key_generator_path, num_validators, base_key=None, s
         else:
             secret_account_phrase = secret_phrase
 
-        if base_key is not None:
-            account_sr25519_output = run_key_generator(key_generator_path,
-                                                       ['key', 'inspect', secret_account_phrase, '--scheme', 'sr25519'])
-        else:
-            account_sr25519_output = run_key_generator(key_generator_path, ['key', 'generate'])
+        account_sr25519_output = run_key_generator(key_generator_path,
+                                                   ['key', 'inspect', secret_account_phrase, '--scheme', 'sr25519'])
         account_sr25519_data = parse_key_output(account_sr25519_output)
 
         # Generate node key
         node_key_file = f'secrets/validator_node_key_{i}'
-        node_key_output = run_key_generator(key_generator_path, ['key', 'generate-node-key'])
-        peer_id = run_key_generator(key_generator_path, ['key', 'generate-node-key'], capture_stderr=True).strip()
+        node_key, peer_id = generate_node_key(key_generator_path)
 
         # Save the node key to the file
         with open(node_key_file, 'w') as f:
-            f.write(node_key_output.strip())
+            f.write(node_key)
 
         validators.append({
             'account_public_key': account_sr25519_data['ss58_public_key'],
